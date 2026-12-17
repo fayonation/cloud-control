@@ -104,6 +104,9 @@ HYBRID_GOAL
   using the lab; the launcher already builds a per-run scoped config.
 - Do not touch Night Shift Lab, user projects outside the target workspace, or
   create/publish Git repositories unless separately approved.
+- For software install/upgrade requests, require verification of the current
+  latest stable upstream release (official GitHub/Docker/npm registry) before
+  pinning a version — never trust model memory for version numbers.
 - Budget caps are enforced by the controller/guard plugin; never increase them
   yourself. The approved first-trial default is automatic; only report a
   blocker if a cap is reached (`needs_approval`).
