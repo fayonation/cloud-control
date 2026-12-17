@@ -1,0 +1,168 @@
+# Hybrid Agent Lab — workstation orchestration pilot
+
+A minimal, reversible pilot: a cheap cloud OpenCode orchestrator (MiMo or Hy4) manages
+sanitized tasks through a local MCP boundary while local Qwen4 / DeepSeek do the work.
+Pilot folder (local checkout used in examples): `~/ai-workspace/projects/hybrid-agent-lab`.
+
+No global OpenCode config, systemd service, package install, model download or model
+weights are required. Run data, raw logs, credentials and local readiness evidence stay
+under ignored paths (`runs/`, `READINESS.md`) and are not published.
+
+## Natural-language entry from any harness
+
+A shared skill is installed at `skill/SKILL.md` (install as `~/.agents/skills/hybrid-agent-lab/SKILL.md` and link into harness skill folders) (linked into
+OpenCode, Pi, Claude, Cursor and Codex skill homes; DSH reads `~/.agents/skills`
+directly) and a one-line trigger is in `~/.agents/AGENTS.md`. Tell any agent in any
+harness — local or cloud — "use Hybrid Agent Lab for <task>" on its current workspace.
+The agent should load the skill and run the launcher below; it does not need lab files
+in the target and must not implement the workflow by hand. If a harness has no shell
+tool, it should give you the exact launcher command instead of pretending activation.
+
+The cloud orchestrator can now plan bounded tasks itself through the sanitized MCP
+`add_task` tool, so `--task-file` is optional for a natural-language goal.
+
+## Quick start
+
+Run from any separate target workspace directory (the launcher does not require files in
+the target):
+
+```bash
+# one-step activation preview (no files, no cloud call, no model load)
+$HOME/ai-workspace/projects/hybrid-agent-lab/bin/hybrid run \
+  --target /path/to/approved-workspace \
+  --prompt "Use the hybrid tools to complete the queued tasks." \
+  --dry-run
+
+# natural-language run: the orchestrator plans bounded tasks via MCP add_task
+$HOME/ai-workspace/projects/hybrid-agent-lab/bin/hybrid run \
+  --target /path/to/approved-workspace \
+  --orchestrator mimo \
+  --prompt "Create answer.txt containing 42 in the workspace." \
+  --wall-seconds 1800
+
+# optional operator-prefilled task list (trusted JSON) is still supported
+$HOME/ai-workspace/projects/hybrid-agent-lab/bin/hybrid run \
+  --target /path/to/approved-workspace \
+  --task-file /path/to/tasks.json \
+  --prompt "Complete all queued tasks using the hybrid tools: status, delegate, check, close."
+```
+
+`--orchestrator hy4` selects the same contract with `opencode-go/hy4-flash`.
+The default budget profile for `run` is `first_trial` (approved 2026-12-17); `--budget-profile setup_smoke` remains available and caps can be tightened
+with `--cloud-usd`, `--cloud-attempts`, `--wall-seconds`, `--local-gpu-seconds`.
+
+The launcher prints an activation acknowledgement with team, run ID, orchestrator route,
+budget, target path and pilot path before starting.
+
+## Inspect, stop, resume, report
+
+```bash
+bin/hybrid status --run-id latest            # human summary (add --json for machine output)
+bin/hybrid status --run-id <id> --json
+bin/hybrid stop --run-id <id>                # writes STOP/control STOP, signals only pilot-owned process
+bin/hybrid approve --run-id <id> --task-id <task> --note "owner approved retry"  # record decision + requeue needs_approval
+bin/hybrid resume --run-id <id> --prompt "Continue queued/review tasks only."
+bin/hybrid report --run-id <id>              # writes/prints runs/<id>/summary.md
+bin/hybrid doctor                            # read-only config/tool/registry checks
+bin/hybrid visual-smoke                      # synthetic local image + deterministic video QA
+bin/hybrid cleanup-model                     # stop only a model loaded by this pilot, if idle
+```
+
+`approve` records an explicit owner/operator decision for a `needs_approval` task
+(e.g. after a retry-limit or timeout), clears its blocker and requeues it; `resume`
+preserves the local ledger checkpoint and requeues interrupted `running` tasks;
+completed tasks cannot be delegated/closed again. STOP/PAUSE markers block model requests
+via the pilot guard plugin and block controller side effects before any worker starts.
+
+For workstation-level install/deploy tasks (Docker/systemd/Tailscale), pass
+`--host-access`: local workers get the approved Docker/Tailscale sockets and the target
+workspace mounted at its real host path. Ordinary project work omits it and stays
+workspace-only. The controller auto-switches/loads the correct local model through the
+existing engine switcher and uses its small approved `--free-vram` parking fallback when
+needed. The default first-trial budget is approved; do not ask the owner for standard
+budget confirmation.
+
+## Task file format
+
+`--task-file` is a trusted operator-owned JSON list. Example synthetic task:
+
+```json
+[
+  {
+    "id": "T-001",
+    "goal": "Create answer.txt whose only content is 42 followed by a newline.",
+    "acceptance": "answer.txt exists and contains the line 42",
+    "commands": ["test -f answer.txt && grep -qx 42 answer.txt"],
+    "role": "qwen4-worker"
+  }
+]
+```
+
+Review tasks use `"role": "deepseek-reviewer", "kind": "review"` and no shell command.
+The cloud orchestrator never receives task file paths, raw files, diffs, logs, prompts or
+artifact contents; it only gets sanitized ledger summaries and validated bounded reports.
+For natural-language planning it may call `add_task` with bounded goal/acceptance and
+deterministic workspace commands (relative paths only; shell commands run inside the
+same restricted Bubblewrap workspace, never with host home/credentials).
+
+## Roles and routing
+
+- `hybrid-mimo`: MiMo V2.6 Flash, `opencode-go/mimo-v2.6-flash` (primary)
+- `hybrid-hy4`: Hy4 Flash, `opencode-go/hy4-flash` (selectable primary)
+- `glm-escalation`: GLM-5.3 Flash, `opencode-go/glm-5.3-flash` (defined, requires separate approval; not live-called)
+- `qwen4-worker`: local Qwen4, resident-bound `bifrost-local/bifrost--qwen4-35b-a3b-ud-q4-k-xl`
+- `deepseek-reviewer`: local DeepSeek 1214 Fast, resident-bound `bifrost-local/bifrost--deepseek-v4.1-flash-1214-xolotl-fast`
+- `visual-reviewer`: local Qwen4 pixel review via Bifrost with positive control
+
+Local role IDs fail closed with `model_not_loaded`/`resident_mismatch` if the wrong
+resident is loaded. Before a local task the controller checks capacity/admission, refuses
+to unload a foreign resident, switches only via existing `local-model` when safe, records
+switch time and resource state, acquires a bounded admission gate lease, and releases it
+before spawning the worker so the gateway's own stream admission is not deadlocked. It
+stops only a pilot-loaded model with `cleanup-model` when admission is idle.
+
+## Security and safety boundaries
+
+- Cloud orchestrator permissions deny every native tool; only `hybrid_status`,
+  `hybrid_delegate`, `hybrid_check`, `hybrid_close` MCP actions are allowed.
+- A per-run XDG config is used; global `~/.config/opencode/opencode.json` is not edited.
+- Ordinary local worker OpenCode runs inside Bubblewrap (`bwrap`) with only the target
+  workspace writable at `/workspace`, private isolated data/state/cache dirs, no cloud
+  config or subscription auth, and only the local Bifrost key bound read-only. No skills,
+  web, subagents, or external directories are allowed. Limitation: the sandbox shares host
+  loopback/network access; shell could reach network if a model used it, though it has no
+  cloud credentials and web tools are denied. Worker tasks are one bounded run each.
+- Approved `--host-access` mode (only for explicit workstation install/deploy tasks)
+  runs the local worker directly as user `fay` with isolated XDG config/data and no cloud
+  credentials, in the `docker` supplementary group via `sg docker`, with the target at its
+  real host path plus Docker/Tailscale sockets. This mode is not filesystem-sandboxed from
+  the host and should not be enabled for ordinary project work.
+- Reports are validated locally with stdlib Python only: strict schema, required fields,
+  2200-char default / 6500-char bounded exception, relative workspace paths only, secret
+  and absolute-path rejection, evidence refs must exist in the local artifact index.
+  Rejected content is never echoed to cloud.
+- No automatic OpenCode compaction/background summary; explicit ledger checkpoints are
+  used instead. Local Qwen4 automatic compaction is not verified/advertised.
+- Generic shared skills are denied for all pilot agents (`skill` permission denied).
+- No cloud fallback on local failure; only the configured agent model is used.
+
+## Rollback
+
+1. Stop any active run: `bin/hybrid stop --run-id latest`.
+2. Release/stop only pilot-owned resources: `bin/hybrid cleanup-model` (checks admission
+   idle and that the resident was loaded by this pilot). Do not stop unrelated models,
+   ComfyUI/Maestro, Night Shift Lab, or edit global config.
+3. Remove pilot-owned folder only with owner approval:
+   `$HOME/ai-workspace/projects/hybrid-agent-lab`.
+4. Remove disposable synthetic fixtures under `/tmp/opencode/hybrid-*` (scratch only).
+5. No global OpenCode config backups exist because no global file was edited. Ordinary
+   OpenCode sessions/config remain as they were; pilot cloud sessions were created with
+   `--archived` under a neutral `/tmp/opencode/hybrid-cloud-cwd` location and reuse
+   existing auth data without copying credentials. Pilot ledger/logs stay under the pilot
+   folder until owner-approved removal.
+
+See `docs/ARCHITECTURE.md` for the design and security model. Local verification evidence is kept in the ignored `runs/` folder (not published).
+
+## License
+
+MIT — see [LICENSE](LICENSE).

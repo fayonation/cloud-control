@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "note": "Role-to-model routing contract. No credentials. Local resident-bound IDs fail closed if the wrong local model is loaded.",
+  "cloud": {
+    "mimo": {
+      "agent": "hybrid-mimo",
+      "provider": "opencode-go",
+      "model": "mimo-v2.6-flash",
+      "route": "opencode-go/mimo-v2.6-flash",
+      "role": "primary_orchestrator",
+      "live_verified": false
+    },
+    "hy4": {
+      "agent": "hybrid-hy4",
+      "provider": "opencode-go",
+      "model": "hy4-flash",
+      "route": "opencode-go/hy4-flash",
+      "role": "selectable_primary_orchestrator",
+      "live_verified": false
+    },
+    "glm": {
+      "agent": "glm-escalation",
+      "provider": "opencode-go",
+      "model": "glm-5.3-flash",
+      "route": "opencode-go/glm-5.3-flash",
+      "role": "optional_escalation",
+      "live_verified": false,
+      "requires_approval": true
+    }
+  },
+  "local": {
+    "qwen4-worker": {
+      "agent": "qwen4-worker",
+      "provider": "bifrost-local",
+      "model": "bifrost--qwen4-35b-a3b-ud-q4-k-xl",
+      "route": "bifrost-local/bifrost--qwen4-35b-a3b-ud-q4-k-xl",
+      "registry_id": "qwen4-35b-a3b-ud-q4-k-xl",
+      "vram_mib": 14700,
+      "responsibility": "routine implementation, tests, concise reporting"
+    },
+    "deepseek-reviewer": {
+      "agent": "deepseek-reviewer",
+      "provider": "bifrost-local",
+      "model": "bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
+      "route": "bifrost-local/bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
+      "registry_id": "deepseek-v4.1-flash-1214-xolotl-fast",
+      "vram_mib": 13824,
+      "responsibility": "difficult architecture, complex debugging, independent technical review"
+    },
+    "visual-reviewer": {
+      "agent": "visual-reviewer",
+      "provider": "bifrost-local",
+      "model": "bifrost--qwen4-35b-a3b-ud-q4-k-xl",
+      "route": "bifrost-local/bifrost--qwen4-35b-a3b-ud-q4-k-xl",
+      "registry_id": "qwen4-35b-a3b-ud-q4-k-xl",
+      "vram_mib": 14700,
+      "responsibility": "pixel-level image review via local positive-control path; video temporal review not_verified"
+    }
+  }
+}

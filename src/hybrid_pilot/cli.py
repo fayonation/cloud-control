@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+from . import budget, controller, paths, resources, visual
+from .paths import CONFIG_DIR, OPENCODE_DIR, PILOT_ROOT, ensure_private_dir, read_json, resolve_run_dir
+
+
+def _print_json(obj) -> None:
+    print(json.dumps(obj, indent=2, sort_keys=True))
+
+
+def cmd_run(args) -> int:
+    target = Path(args.target).expanduser().resolve()
+    if not target.is_dir():
+        print(f"error: target workspace not found: {target}", file=sys.stderr)
+        return 2
+    caps = budget.load_profile(args.budget_profile)
+    if args.cloud_usd is not None:
+        caps["cloud_usd"] = args.cloud_usd
+    if args.cloud_attempts is not None:
+        caps["cloud_attempts"] = args.cloud_attempts
+    if args.wall_seconds is not None:
+        caps["wall_seconds"] = args.wall_seconds
+    if args.local_gpu_seconds is not None:
+        caps["local_gpu_seconds"] = args.local_gpu_seconds
+    orch_cfg = (controller.load_roles().get("cloud") or {}).get(args.orchestrator) or {}
+    if not orch_cfg:
+        print("error: unknown orchestrator", file=sys.stderr)
+        return 2
+    prompt = args.prompt or (
+        "Use the hybrid tools to inspect the ledger, delegate every queued task, "
+        "run checks, and close only passing tasks. Report the final task states briefly."
+    )
+    if args.dry_run:
+        print("Hybrid Agent Lab activation (dry-run)")
+        print("Team: hybrid-agent-lab")
+        print(f"Orchestrator: {args.orchestrator} ({orch_cfg.get('route')})")
+        print(f"Run ID: {paths.new_run_id()}")
+        print(
+            f"Budget: cloud_usd<={caps.get('cloud_usd')} cloud_attempts<={caps.get('cloud_attempts')} "
+            f"wall_seconds<={caps.get('wall_seconds')} local_gpu_seconds<={caps.get('local_gpu_seconds')} renders<={caps.get('renders')}"
+        )
+        print(f"Target: {target}")
+        print(f"Pilot: {PILOT_ROOT}")
+        if args.host_access:
+            print("Host access: approved host-level mode enabled for workers")
+        return 0
+    task_specs = None
+    if args.task_file:
+        try:
+            task_specs = json.loads(Path(args.task_file).read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"error: cannot read task file: {type(exc).__name__}", file=sys.stderr)
+            return 2
+    try:
+        run_dir, meta = controller.create_run(
+            target,
+            prompt,
+            orchestrator=args.orchestrator,
+            caps=caps,
+            task_specs=task_specs,
+            run_id=args.run_id,
+            host_access=args.host_access,
+        )
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print("Hybrid Agent Lab activation")
+    print("Team: hybrid-agent-lab")
+    print(f"Orchestrator: {meta['orchestrator']['name']} ({meta['orchestrator']['route']})")
+    print(f"Run ID: {meta['run_id']}")
+    print(
+        f"Budget: cloud_usd<={caps.get('cloud_usd')} cloud_attempts<={caps.get('cloud_attempts')} "
+        f"wall_seconds<={caps.get('wall_seconds')} local_gpu_seconds<={caps.get('local_gpu_seconds')} renders<={caps.get('renders')}"
+    )
+    print(f"Target: {meta['target_path']}")
+    print(f"Pilot: {PILOT_ROOT}")
+    if meta.get("host_access"):
+        print("Host access: approved host-level mode enabled for workers")
+    sys.stdout.flush()
+    result = controller.launch_cloud_and_wait(run_dir, prompt)
+    print(f"Run status: {result['status']}")
+    print(f"Summary: {run_dir / 'summary.md'}")
+    for row in result["summary"]["tasks"]["rows"]:
+        print(f"Task {row['task_id']}: {row['state']} (report={row.get('report_ref')}, evidence={','.join(row.get('evidence_refs') or []) or '-'})")
+    return 0 if result["status"] == "completed" else 2
+
+
+def cmd_status(args) -> int:
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        meta = read_json(run_dir / "run.json") or {}
+        out = controller.status_for_cloud(run_dir)
+        out["local"] = {
+            "target_path": meta.get("target_path"),
+            "run_dir": str(run_dir),
+            "orchestrator": meta.get("orchestrator"),
+            "status": meta.get("status"),
+            "warnings": meta.get("warnings"),
+        }
+        _print_json(out)
+    else:
+        print(controller.status_human(run_dir))
+    return 0
+
+
+def cmd_stop(args) -> int:
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+        res = controller.stop_run(run_dir)
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    _print_json(res)
+    return 0
+
+
+def cmd_resume(args) -> int:
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+        if args.dry_run:
+            ledger = controller.LedgerStore(run_dir).read()
+            print("Hybrid Agent Lab resume (dry-run)")
+            print(f"Run ID: {read_json(run_dir / 'run.json', {}).get('run_id')}")
+            print("Checkpoint: " + json.dumps(controller.sanitized_checkpoint(ledger), sort_keys=True))
+            return 0
+        info, prompt = controller.resume_run(run_dir, user_prompt=args.prompt, orchestrator=args.orchestrator)
+        print("Hybrid Agent Lab resume")
+        print(f"Run ID: {read_json(run_dir / 'run.json', {}).get('run_id')}")
+        print("Team: hybrid-agent-lab")
+        sys.stdout.flush()
+        result = controller.wait_launched(run_dir, info)
+        print(f"Run status: {result['status']}")
+        print(f"Summary: {run_dir / 'summary.md'}")
+        return 0 if result["status"] == "completed" else 2
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_approve(args) -> int:
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+        res = controller.approve_task(run_dir, args.task_id, note=args.note or "")
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    _print_json(res)
+    return 0 if res.get("ok") else 2
+
+
+def cmd_report(args) -> int:
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+        summary = controller.finalize_existing_run(run_dir)
+        if args.json:
+            _print_json(summary)
+        else:
+            md = run_dir / "summary.md"
+            print(md.read_text(encoding="utf-8") if md.exists() else controller.telemetry.render_summary_md(summary))
+        return 0
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_doctor(args) -> int:
+    checks = {}
+    for name, path in {
+        "opencode": paths.OPENCODE_BIN,
+        "bwrap": Path("/usr/bin/bwrap"),
+        "ffmpeg": Path("/usr/bin/ffmpeg"),
+        "ffprobe": Path("/usr/bin/ffprobe"),
+        "local-model": paths.LOCAL_MODEL_BIN,
+        "local-admit-client": paths.LOCAL_ADMIT_BIN,
+        "local_key_file": paths.LOCAL_KEY_PATH,
+    }.items():
+        checks[name] = {"path": str(path), "exists": path.exists(), "executable": os.access(path, os.X_OK)}
+    roles = read_json(CONFIG_DIR / "roles.json", {})
+    cfg_paths = [CONFIG_DIR / "roles.json", CONFIG_DIR / "budget.json", CONFIG_DIR / "rates.json", OPENCODE_DIR / "opencode.json"]
+    secret_re = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+    secret_hits = []
+    for p in cfg_paths:
+        if p.exists():
+            text = p.read_text(encoding="utf-8", errors="replace")
+            if secret_re.search(text):
+                secret_hits.append(p.name)
+    agents = sorted(p.name for p in (OPENCODE_DIR / "agents").glob("*.md"))
+    plugin_ok = (OPENCODE_DIR / "plugins" / "hybrid-guard.ts").exists()
+    local_list = resources._run([str(paths.LOCAL_MODEL_BIN), "list"], timeout=15)
+    local_ids = set()
+    for line in (local_list[1] or "").splitlines():
+        if line.strip():
+            local_ids.add(line.split()[0])
+    local_roles = roles.get("local") or {}
+    registry_ok = all((cfg.get("registry_id") in local_ids) for cfg in local_roles.values() if isinstance(cfg, dict))
+    result = {
+        "ok": bool(
+            checks["opencode"]["executable"]
+            and checks["bwrap"]["executable"]
+            and checks["ffmpeg"]["executable"]
+            and checks["ffprobe"]["executable"]
+            and checks["local-model"]["executable"]
+            and checks["local-admit-client"]["executable"]
+            and checks["local_key_file"]["exists"]
+            and not secret_hits
+            and plugin_ok
+            and registry_ok
+        ),
+        "pilot_root": str(PILOT_ROOT),
+        "checks": checks,
+        "agents": agents,
+        "plugin_hybrid_guard": plugin_ok,
+        "secret_hits_in_config": secret_hits,
+        "roles": {
+            "cloud": {k: (v.get("route") if isinstance(v, dict) else None) for k, v in (roles.get("cloud") or {}).items()},
+            "local": {k: {"route": v.get("route"), "registry_id": v.get("registry_id"), "registry_present": v.get("registry_id") in local_ids} for k, v in local_roles.items()},
+        },
+        "global_config_path": str(paths.HOME / ".config" / "opencode" / "opencode.json"),
+        "note": "Doctor is read-only; no cloud call and no model switch.",
+    }
+    _print_json(result)
+    return 0 if result["ok"] else 1
+
+
+def cmd_cleanup_model(args) -> int:
+    res = resources.cleanup_owned_model()
+    _print_json(res)
+    return 0 if res.get("ok") else 2
+
+
+def cmd_visual_smoke(args) -> int:
+    try:
+        if args.run_id:
+            run_dir = resolve_run_dir(args.run_id)
+        else:
+            target = Path("/tmp/opencode/hybrid-visual-fixture")
+            ensure_private_dir(target)
+            run_dir, _ = controller.create_run(target, "synthetic visual and video verification", orchestrator="mimo", caps=budget.load_profile("setup_smoke"))
+        meta = read_json(run_dir / "run.json") or {}
+        vis = visual.synthetic_visual_smoke(run_dir, meta)
+        video = visual.synthetic_video_smoke(run_dir)
+        result = {"run_id": meta.get("run_id"), "run_dir": str(run_dir), "visual": vis, "video": video}
+        if not args.no_finalize:
+            def mutate(m):
+                m["status"] = "verification"
+            controller.update_run(run_dir, mutate)
+            controller.finalize_existing_run(run_dir)
+        _print_json(result)
+        return 0 if vis.get("ok") and video.get("ok") else 2
+    except Exception as exc:
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="hybrid", description="Hybrid Agent Lab pilot controller")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    r = sub.add_parser("run", help="start a pilot run against a target workspace")
+    r.add_argument("--target", required=True, help="approved target workspace directory")
+    r.add_argument("--prompt", default=None, help="instruction for the cloud orchestrator")
+    r.add_argument("--orchestrator", choices=["mimo", "hy4"], default="mimo")
+    r.add_argument("--task-file", default=None, help="operator-approved JSON task list")
+    r.add_argument("--budget-profile", default="first_trial")
+    r.add_argument("--host-access", action="store_true", help="approved host-level mode: expose Docker/Tailscale sockets to local workers and mount target at its real host path")
+    r.add_argument("--cloud-usd", type=float, default=None)
+    r.add_argument("--cloud-attempts", type=int, default=None)
+    r.add_argument("--wall-seconds", type=float, default=None)
+    r.add_argument("--local-gpu-seconds", type=float, default=None)
+    r.add_argument("--run-id", default=None)
+    r.add_argument("--dry-run", action="store_true")
+    r.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("status", help="show a run's status")
+    s.add_argument("--run-id", default=None)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_status)
+
+    st = sub.add_parser("stop", help="stop a running pilot safely (pilot-owned process only)")
+    st.add_argument("--run-id", default=None)
+    st.set_defaults(func=cmd_stop)
+
+    ap = sub.add_parser("approve", help="record an owner/operator decision and requeue a needs_approval task")
+    ap.add_argument("--run-id", required=True)
+    ap.add_argument("--task-id", required=True)
+    ap.add_argument("--note", default="")
+    ap.set_defaults(func=cmd_approve)
+
+    rs = sub.add_parser("resume", help="resume a stopped/interrupted run by ID from the ledger checkpoint")
+    rs.add_argument("--run-id", default="latest")
+    rs.add_argument("--prompt", default=None)
+    rs.add_argument("--orchestrator", choices=["mimo", "hy4"], default=None)
+    rs.add_argument("--dry-run", action="store_true")
+    rs.set_defaults(func=cmd_resume)
+
+    rp = sub.add_parser("report", help="print/generate the run summary report")
+    rp.add_argument("--run-id", default=None)
+    rp.add_argument("--json", action="store_true")
+    rp.set_defaults(func=cmd_report)
+
+    d = sub.add_parser("doctor", help="read-only pilot checks")
+    d.set_defaults(func=cmd_doctor)
+
+    c = sub.add_parser("cleanup-model", help="stop only the local model loaded by this pilot, if idle")
+    c.set_defaults(func=cmd_cleanup_model)
+
+    v = sub.add_parser("visual-smoke", help="run synthetic local image + deterministic video QA")
+    v.add_argument("--run-id", default=None)
+    v.add_argument("--no-finalize", action="store_true")
+    v.set_defaults(func=cmd_visual_smoke)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))

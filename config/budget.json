@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "note": "Starting caps, not predictions or permission to spend. OpenCode Go usage is subscription allowance equivalent, not cash spending.",
+  "setup_smoke": {
+    "cloud_usd": 0.5,
+    "cloud_attempts": 50,
+    "wall_seconds": 2700,
+    "local_gpu_seconds": 1200,
+    "renders": 0,
+    "warn_fraction": 0.7
+  },
+  "first_trial_template": {
+    "cloud_usd": 1.0,
+    "cloud_attempts": 100,
+    "wall_seconds": 7200,
+    "local_gpu_seconds": 1800,
+    "renders": 0,
+    "warn_fraction": 0.7,
+    "requires_separate_approval": true
+  },
+  "first_trial": {
+    "cloud_usd": 1.0,
+    "cloud_attempts": 100,
+    "wall_seconds": 7200,
+    "local_gpu_seconds": 1800,
+    "renders": 0,
+    "warn_fraction": 0.7,
+    "approved_by_owner": "2026-12-17",
+    "note": "Owner approved the first real trial in the Hosting Immich session; use automatically without renewing approval. Stop at limits."
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode-go/mimo-v2.6-flash",
+  "default_agent": "hybrid-mimo",
+  "compaction": {
+    "auto": false,
+    "background": false
+  },
+  "experimental": {
+    "todo": false,
+    "subagent_depth": 1
+  },
+  "permissions": [
+    {
+      "action": "*",
+      "resource": "*",
+      "effect": "deny"
+    }
+  ],
+  "providers": {
+    "bifrost-local": {
+      "name": "Bifrost local (workstation models)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:18078/v1",
+        "headerTimeout": 900000,
+        "apiKey": "{file:~/.local/share/bifrost-local/app-keys/opencode-local-llama.key}"
+      },
+      "headers": {
+        "x-bf-passthrough-extra-params": "true"
+      },
+      "models": {
+        "bifrost--qwen4-35b-a3b-ud-q4-k-xl": {
+          "modelID": "bifrost--qwen4-35b-a3b-ud-q4-k-xl",
+          "name": "Bifrost local Qwen4 worker (resident-bound)",
+          "limit": {
+            "context": 262144,
+            "output": 16384
+          }
+        },
+        "bifrost--deepseek-v4.1-flash-1214-xolotl-fast": {
+          "modelID": "bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
+          "name": "Bifrost local DeepSeek reviewer (resident-bound)",
+          "limit": {
+            "context": 262144,
+            "output": 16384
+          }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "hybrid": {
+        "type": "local",
+        "command": [
+          "/usr/bin/python3",
+          "-B",
+          "scripts/hybrid_mcp.py"
+        ],
+        "cwd": ".",
+        "codemode": false,
+        "environment": {
+          "HYBRID_RUN_ID": "{env:HYBRID_RUN_ID}",
+          "HYBRID_RUN_DIR": "{env:HYBRID_RUN_DIR}",
+          "HYBRID_TARGET": "{env:HYBRID_TARGET}",
+          "HYBRID_SESSION_ROLE": "cloud"
+        }
+      }
+    }
+  }
+}

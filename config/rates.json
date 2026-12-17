@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "note": "Rate/allowance snapshot template. Actual per-run snapshot is written at run start. Do not hardcode stale allowances.",
+  "cloud": {
+    "provider": "opencode-go",
+    "source": "OpenCode session response metadata and OpenCode Go console usage; estimate unless observed provider delta is available",
+    "allowance_status": "estimated",
+    "token_model": "cached input may be included in input; reasoning may be included in output; only mutually exclusive categories are billed"
+  },
+  "local": {
+    "provider": "bifrost-local",
+    "status": "no cloud token charge; GPU electricity/opportunity cost unmeasured"
+  }
+}
