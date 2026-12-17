@@ -35,10 +35,19 @@ _PRIVATE_PATH_PATTERNS = [
 ]
 
 
+_PATH_TOKEN_RE = re.compile(
+    r"(?<![\w:])(?:/(?:home|Users|root|etc|var|tmp|opt|mnt|usr|proc|sys|run)(?:/[^\s\"'`,;:)\]]*)?|~/[^\s\"'`,;:)\]]*|[A-Za-z]:\\[^\s\"'`,;:)\]]*)"
+)
+
+
 class ReportError(ValueError):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+def _redact_paths(text: str) -> str:
+    return _PATH_TOKEN_RE.sub("[local-path]", text)
 
 
 def _forbidden_code(text: str) -> str | None:
@@ -101,9 +110,15 @@ def _check_text_field(value: Any, field: str, max_len: int) -> str:
     s = value.strip()
     if not s or len(s) > max_len:
         raise ReportError(f"invalid_{field}")
-    bad = _forbidden_code(s)
-    if bad:
-        raise ReportError(f"forbidden_{field}:{bad}")
+    if "\x00" in s or any(pat.search(s) for pat in _SECRET_PATTERNS):
+        raise ReportError(f"forbidden_{field}:secret_like_content")
+    # Redact absolute private/container paths instead of rejecting an otherwise
+    # valid bounded report; no raw local path is passed to cloud.
+    s = _redact_paths(s).strip()
+    if not s:
+        raise ReportError(f"invalid_{field}")
+    if len(s) > max_len:
+        raise ReportError(f"invalid_{field}")
     return s
 
 

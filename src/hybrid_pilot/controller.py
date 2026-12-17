@@ -591,6 +591,7 @@ def _worker_prompt(run_id: str, task: dict, host_access: bool = False) -> str:
     )
     return (
         f"Hybrid Agent Lab task {task['id']} (run {run_id}).\n\n"
+        f"For your final JSON report, task_id MUST be exactly {json.dumps(task['id'])} — nothing else.\n\n"
         f"Goal: {task['goal']}\n\n"
         f"Acceptance criteria: {task['acceptance']}\n\n"
         "Work only in the current workspace using relative paths. Keep the change small. "

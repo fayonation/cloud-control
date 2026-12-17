@@ -104,9 +104,10 @@ class ReportValidatorTests(unittest.TestCase):
         res = report.validate_report(self.good(summary="token is sk-abcdefghijklmnop"), self.task, self.ledger, self.target)
         self.assertFalse(res["ok"])
         self.assertTrue(any("secret_like" in e for e in res["errors"]))
-        res = report.validate_report(self.good(summary="see /home/example/secret.txt"), self.task, self.ledger, self.target)
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("absolute_private_path" in e for e in res["errors"]))
+        res = report.validate_report(self.good(summary="see /home/example/secret.txt and /home/node/.n8n"), self.task, self.ledger, self.target)
+        self.assertTrue(res["ok"])
+        self.assertNotIn("/home/", res["report"]["summary"])
+        self.assertIn("[local-path]", res["report"]["summary"])
 
     def test_path_escape_rejected(self):
         for bad in ["/etc/passwd", "../outside.txt", "a/../../b"]:
