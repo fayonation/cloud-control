@@ -11,7 +11,7 @@ PILOT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = PILOT_ROOT / "config"
 OPENCODE_DIR = PILOT_ROOT / ".opencode"
 SCRIPTS_DIR = PILOT_ROOT / "scripts"
-RUNS_DIR = PILOT_ROOT / "runs"
+RUNS_DIR = Path(os.environ.get("HYBRID_RUNS_DIR", str(PILOT_ROOT / "runs")))
 SCRATCH_ROOT = Path(os.environ.get("HYBRID_SCRATCH", "/tmp/opencode" if Path("/tmp/opencode").is_dir() else tempfile.gettempdir()))
 
 HOME = Path.home()

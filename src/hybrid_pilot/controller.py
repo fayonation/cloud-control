@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import budget, opencode_runtime, paths, report, resources, telemetry
+from . import budget, opencode_runtime, paths, report, resources, snapshot, telemetry, watchdog
 from .ledger import (
     LedgerStore,
     add_event,
@@ -108,6 +108,8 @@ def create_run(
     if caps is None:
         caps = budget.load_profile("setup_smoke")
     caps = dict(caps)
+    if "hours" not in caps and isinstance(caps.get("wall_seconds"), (int, float)):
+        caps["hours"] = round(float(caps["wall_seconds"]) / 3600.0, 3)
     rid = run_id or paths.new_run_id()
     run_dir = paths.RUNS_DIR / rid
     ensure_private_dir(run_dir)
@@ -117,6 +119,14 @@ def create_run(
     ensure_private_dir(run_dir / "tasks")
     ensure_private_dir(run_dir / "logs")
     ts = now_iso()
+    wall = caps.get("wall_seconds")
+    deadline_at = None
+    if isinstance(wall, (int, float)) and wall > 0:
+        from datetime import datetime, timedelta, timezone
+
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        ts = now_dt.isoformat().replace("+00:00", "Z")
+        deadline_at = (now_dt + timedelta(seconds=float(wall))).isoformat().replace("+00:00", "Z")
     meta = {
         "schema": 1,
         "run_id": rid,
@@ -129,6 +139,8 @@ def create_run(
         "prompt": prompt,
         "orchestrator": orch,
         "caps": caps,
+        "hours": caps.get("hours"),
+        "deadline_at": deadline_at,
         "host_access": bool(host_access),
         "local_gpu_seconds_used": 0.0,
         "renders_used": 0,
@@ -137,6 +149,7 @@ def create_run(
         "usage": {"cloud": {}, "local": {}, "other": {}},
         "cloud_proc": None,
         "resume_count": 0,
+        "segments": 0,
     }
     ledger = new_ledger(rid)
     if task_specs:
@@ -144,6 +157,27 @@ def create_run(
     store = LedgerStore(run_dir)
     write_json_private(store.path, ledger)
     write_json_private(run_dir / "run.json", meta)
+    if isinstance(wall, (int, float)) and wall > 0:
+        deadline_epoch = time.time() + float(wall)
+        write_json_private(
+            run_dir / "deadline.json",
+            {"deadline": deadline_epoch, "deadline_at": deadline_at, "hours": caps.get("hours"), "created_at": ts},
+        )
+    try:
+        snapshot.write_baseline(run_dir, target_path)
+        cp = snapshot.create_checkpoint(
+            run_dir,
+            target_path,
+            "initial",
+            {"run_id": rid, "state": "created"},
+            keep=int(caps.get("checkpoint_keep") or snapshot.DEFAULT_KEEP_CHECKPOINTS),
+        )
+        telemetry.append_metric(
+            run_dir,
+            {"event": "checkpoint_created", "label": "initial", "checkpoint_id": cp.get("id"), "files": cp.get("copied_files"), "bytes": cp.get("copied_bytes")},
+        )
+    except OSError:
+        telemetry.append_metric(run_dir, {"event": "baseline_failed", "reason": "os_error"})
     budget.write_cloud_cap(run_dir, int(caps.get("cloud_attempts", 0)))
     # Ensure the plugin's counter exists with private permissions.
     write_text_private(run_dir / "budget" / "cloud_attempts.jsonl", "", 0o600)
@@ -157,6 +191,8 @@ def create_run(
             "status": "created",
             "orchestrator": orch.get("route"),
             "caps": caps,
+            "hours": caps.get("hours"),
+            "deadline_at": deadline_at,
         },
     )
     return run_dir, meta
@@ -351,7 +387,7 @@ def finish_cloud(run_dir: Path, wait_result: dict | None = None, exit_code: int 
     states = [t.get("state") for t in tasks]
     if budget.has_marker(run_dir, "STOP") or wait_result.get("stopped_by_marker"):
         status = "stopped"
-    elif wait_result.get("timed_out"):
+    elif wait_result.get("timed_out") or wait_result.get("stalled"):
         status = "needs_approval"
     elif budget.has_marker(run_dir, "PAUSE"):
         status = "needs_approval"
@@ -368,7 +404,12 @@ def finish_cloud(run_dir: Path, wait_result: dict | None = None, exit_code: int 
     else:
         status = "failed"
 
-    if status in ("stopped", "needs_approval") and (wait_result.get("timed_out") or wait_result.get("stopped_by_marker") or budget.has_marker(run_dir, "STOP")):
+    if status in ("stopped", "needs_approval") and (
+        wait_result.get("timed_out")
+        or wait_result.get("stopped_by_marker")
+        or wait_result.get("stalled")
+        or budget.has_marker(run_dir, "STOP")
+    ):
         store = LedgerStore(run_dir)
         with store.locked() as ledger:
             for t in (ledger.get("tasks") or {}).values():
@@ -405,6 +446,7 @@ def finish_cloud(run_dir: Path, wait_result: dict | None = None, exit_code: int 
             "duration_s": round(duration, 2),
             "usage": parsed["usage"],
             "status": status,
+            "stalled": bool(wait_result.get("stalled")),
         },
     )
 
@@ -427,7 +469,216 @@ def finish_cloud(run_dir: Path, wait_result: dict | None = None, exit_code: int 
             run_dir,
             {"event": "cloud_log_saved", "sha256": hashlib.sha256(raw_text.encode()).hexdigest(), "bytes": len(raw_text)},
         )
-    return {"status": status, "summary": summary}
+    return {"status": status, "summary": summary, "wait": wait_result}
+
+
+def _kill_and_reap(pid: int, grace_s: float = 3.0) -> int | None:
+    for killer in (os.killpg, os.kill):
+        try:
+            killer(pid, signal.SIGTERM)
+            break
+        except OSError:
+            continue
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        try:
+            wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return None
+        if wpid == pid:
+            if os.WIFEXITED(wstatus):
+                return os.WEXITSTATUS(wstatus)
+            if os.WIFSIGNALED(wstatus):
+                return -os.WTERMSIG(wstatus)
+            return None
+        time.sleep(0.1)
+    for killer in (os.killpg, os.kill):
+        try:
+            killer(pid, signal.SIGKILL)
+            break
+        except OSError:
+            continue
+    try:
+        _, wstatus = os.waitpid(pid, 0)
+        if os.WIFEXITED(wstatus):
+            return os.WEXITSTATUS(wstatus)
+        if os.WIFSIGNALED(wstatus):
+            return -os.WTERMSIG(wstatus)
+    except (ChildProcessError, OSError):
+        pass
+    return -9
+
+
+def _ledger_signature(ledger: dict) -> str:
+    rows = []
+    for task in sorted((ledger.get("tasks") or {}).values(), key=lambda t: str(t.get("id"))):
+        rows.append(
+            [
+                task.get("id"),
+                task.get("state"),
+                task.get("attempts"),
+                task.get("report_ref"),
+                task.get("last_failure_class"),
+                len(task.get("evidence_refs") or []),
+            ]
+        )
+    return json.dumps(rows, separators=(",", ":"))
+
+
+def _ledger_digest(run_dir: Path) -> str:
+    try:
+        ledger = LedgerStore(run_dir).read()
+    except Exception:
+        return "missing"
+    return sha256_text(_ledger_signature(ledger))
+
+
+def _journal(run_dir: Path, event: str, **fields) -> None:
+    try:
+        logs_dir = ensure_private_dir(Path(run_dir) / "logs")
+        path = logs_dir / "journal.jsonl"
+        if path.is_file() and path.stat().st_size > 5 * 1024 * 1024:
+            try:
+                os.replace(path, logs_dir / "journal.1.jsonl")
+            except OSError:
+                pass
+        record = {"ts": now_iso(), "event": event}
+        record.update({k: v for k, v in fields.items() if k not in ("prompt", "content", "text", "report", "raw")})
+        line = json.dumps(telemetry._clean(record), sort_keys=True) + "\n"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def write_heartbeat(run_dir: Path, segment: int = 0, phase: str = "running") -> dict:
+    meta = read_json(Path(run_dir) / "run.json") or {}
+    try:
+        ledger = LedgerStore(run_dir).read()
+    except Exception:
+        ledger = {"tasks": {}}
+    states: dict[str, int] = {}
+    for task in (ledger.get("tasks") or {}).values():
+        st = str(task.get("state") or "unknown")
+        states[st] = states.get(st, 0) + 1
+    b = budget.assess(run_dir, meta, ledger, write_pause=False)
+    deadline = budget.deadline_from_meta(meta)
+    now = time.time()
+    data = {
+        "ts": now_iso(),
+        "epoch": round(now, 3),
+        "run_id": meta.get("run_id"),
+        "status": meta.get("status"),
+        "phase": phase,
+        "segment": segment,
+        "cloud_pid": (meta.get("cloud_proc") or {}).get("pid"),
+        "deadline_at": meta.get("deadline_at"),
+        "remaining_s": round(max(0.0, deadline - now), 1) if deadline is not None else None,
+        "wall_seconds_used": b["checks"]["wall_seconds"]["used"],
+        "cloud_attempts_used": b["checks"]["cloud_attempts"]["used"],
+        "local_gpu_seconds_used": b["checks"]["local_gpu_seconds"]["used"],
+        "tasks": {"total": len(ledger.get("tasks") or {}), "states": states},
+    }
+    write_json_private(Path(run_dir) / "heartbeat.json", data)
+    return data
+
+
+def _wait_cloud_segment(run_dir: Path, info: dict, inactivity_s: float | None = None) -> dict:
+    meta = read_json(run_dir / "run.json") or {}
+    pid = info["pid"]
+    caps = meta.get("caps") or {}
+    if inactivity_s is None:
+        inactivity_s = caps.get("watchdog_inactivity_s", 900)
+    wd = watchdog.Watchdog(float(inactivity_s if inactivity_s is not None else 900))
+    target = Path(str(meta.get("target_path") or "."))
+    raw_path = info.get("raw_path")
+    if not isinstance(raw_path, Path):
+        raw_path = Path(str(raw_path)) if raw_path else run_dir / "logs" / "cloud.raw.jsonl"
+    deadline = budget.deadline_from_meta(meta)
+    stopped = timed_out = stalled = False
+    exit_code = None
+    last_ws = 0.0
+    ws_digest = ""
+    last_hb = 0.0
+    segment_no = int(((meta.get("cloud_proc") or {}).get("run_number")) or 0)
+    while True:
+        now = time.monotonic()
+        if budget.has_marker(run_dir, "STOP"):
+            stopped = True
+        if deadline is not None and time.time() >= deadline:
+            timed_out = True
+        try:
+            log_size = raw_path.stat().st_size if raw_path.is_file() else 0
+        except OSError:
+            log_size = 0
+        ledger_digest = _ledger_digest(run_dir)
+        if now - last_ws >= 5.0 or not ws_digest:
+            ws_digest = watchdog.workspace_digest(target)
+            last_ws = now
+        digest = watchdog.progress_digest([str(log_size), ledger_digest, ws_digest])
+        wd.observe(digest, now)
+        if wd.stalled(now):
+            stalled = True
+        if now - last_hb >= 5.0:
+            try:
+                write_heartbeat(run_dir, segment=segment_no, phase="running")
+            except Exception:
+                pass
+            last_hb = now
+        try:
+            wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            # Not a child of this process anymore (or already reaped): poll liveness.
+            try:
+                os.kill(pid, 0)
+                wpid, wstatus = 0, 0
+            except OSError:
+                break
+        if wpid == pid:
+            if os.WIFEXITED(wstatus):
+                exit_code = os.WEXITSTATUS(wstatus)
+            elif os.WIFSIGNALED(wstatus):
+                exit_code = -os.WTERMSIG(wstatus)
+            break
+        if stopped or timed_out or stalled:
+            if stalled and not stopped and not timed_out:
+                idle_s = round(wd.elapsed_idle(now), 1)
+                _journal(
+                    run_dir,
+                    "watchdog_stall",
+                    segment=segment_no,
+                    pid=pid,
+                    idle_s=idle_s,
+                    inactivity_s=float(inactivity_s if inactivity_s is not None else 900),
+                )
+                telemetry.append_metric(
+                    run_dir,
+                    {
+                        "event": "watchdog_stall",
+                        "segment": segment_no,
+                        "pid": pid,
+                        "idle_s": idle_s,
+                        "inactivity_s": float(inactivity_s if inactivity_s is not None else 900),
+                    },
+                )
+            _kill_recorded_worker(run_dir)
+            exit_code = _kill_and_reap(pid)
+            break
+        time.sleep(0.3)
+    return {
+        "exit_code": exit_code,
+        "stopped_by_marker": stopped,
+        "timed_out": timed_out,
+        "stalled": stalled,
+    }
+
+
+def wait_segment(run_dir: Path, info: dict, inactivity_s: float | None = None) -> dict:
+    return _wait_cloud_segment(run_dir, info, inactivity_s=inactivity_s)
 
 
 def _kill_recorded_worker(run_dir: Path) -> None:
@@ -444,81 +695,285 @@ def _kill_recorded_worker(run_dir: Path) -> None:
 
 
 def wait_launched(run_dir: Path, info: dict) -> dict:
-    meta = read_json(run_dir / "run.json")
-    pid = info["pid"]
-    caps = meta.get("caps") or {}
-    wall = caps.get("wall_seconds")
-    started_at = meta.get("started_at")
-    try:
-        from datetime import datetime
-        st = datetime.fromisoformat(str(started_at).replace("Z", "+00:00")).timestamp()
-        remaining = max(0.1, float(wall) - (time.time() - st)) if isinstance(wall, (int, float)) else None
-    except Exception:
-        remaining = float(wall) if isinstance(wall, (int, float)) else None
-    deadline = time.monotonic() + remaining if remaining is not None else None
-    stopped = False
-    timed_out = False
-    exit_code = None
-    while True:
-        if budget.has_marker(run_dir, "STOP"):
-            stopped = True
-        # waitpid WNOHANG
-        try:
-            wpid, wstatus = os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            wpid, wstatus = pid, 0
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.2)
-                continue
-            except OSError:
-                break
-        if wpid == pid:
-            if os.WIFEXITED(wstatus):
-                exit_code = os.WEXITSTATUS(wstatus)
-            elif os.WIFSIGNALED(wstatus):
-                exit_code = -os.WTERMSIG(wstatus)
-            break
-        if stopped or (deadline is not None and time.monotonic() >= deadline):
-            if deadline is not None and not stopped and time.monotonic() >= deadline:
-                timed_out = True
-            _kill_recorded_worker(run_dir)
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except OSError:
-                pass
-            # give it a short grace then kill
-            t0 = time.monotonic()
-            while time.monotonic() - t0 < 3:
-                try:
-                    wpid2, wstatus2 = os.waitpid(pid, os.WNOHANG)
-                except ChildProcessError:
-                    wpid2 = pid
-                    break
-                if wpid2 == pid:
-                    if os.WIFEXITED(wstatus2):
-                        exit_code = os.WEXITSTATUS(wstatus2)
-                    elif os.WIFSIGNALED(wstatus2):
-                        exit_code = -os.WTERMSIG(wstatus2)
-                    break
-                time.sleep(0.2)
-            else:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    os.waitpid(pid, 0)
-                except OSError:
-                    pass
-            break
-        time.sleep(0.3)
-    return finish_cloud(run_dir, {"stopped_by_marker": stopped, "timed_out": timed_out}, exit_code)
+    wait_result = _wait_cloud_segment(run_dir, info)
+    return finish_cloud(run_dir, wait_result, wait_result.get("exit_code"))
 
 
 def launch_cloud_and_wait(run_dir: Path, prompt: str, orchestrator: str | None = None) -> dict:
     info = launch_cloud(run_dir, prompt, orchestrator=orchestrator)
     return wait_launched(run_dir, info)
+
+
+@contextmanager
+def _supervisor_lock(run_dir: Path):
+    path = Path(run_dir) / "supervisor.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("run_already_active") from None
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _requeue_interrupted(run_dir: Path, event: str = "task_interrupted") -> int:
+    count = 0
+    store = LedgerStore(run_dir)
+    with store.locked() as ledger:
+        for task in (ledger.get("tasks") or {}).values():
+            if task.get("state") == "running":
+                task["state"] = "queued"
+                task["blocker"] = "interrupted"
+                task["updated_at"] = now_iso()
+                add_event(ledger, event, task_id=task.get("id"), requeued=True)
+                count += 1
+    return count
+
+
+def _has_continuable_work(ledger: dict) -> bool:
+    tasks = list((ledger.get("tasks") or {}).values())
+    if not tasks:
+        return True
+    for task in tasks:
+        state = task.get("state")
+        if state in ("queued", "review", "running"):
+            return True
+        if state == "failed":
+            last = task.get("last_failure_class")
+            if last and int((task.get("failure_counts") or {}).get(last, 0)) >= 2:
+                continue
+            if int(task.get("attempts") or 0) >= 4:
+                continue
+            return True
+    return False
+
+
+def _continuation_prompt(run_dir: Path, meta: dict) -> str:
+    ledger = LedgerStore(run_dir).read()
+    checkpoint = sanitized_checkpoint(ledger)
+    deadline = budget.deadline_from_meta(meta)
+    remaining = None
+    if deadline is not None:
+        remaining = max(0, int(deadline - time.time()))
+    parts = [
+        "Continue this Hybrid Agent Lab long-session run from the local checkpoint below.",
+        "Call status first. Delegate queued tasks and check/close review tasks. Use dependencies for staged work.",
+        "Do not replay completed tasks. Never ask for raw files, logs, absolute paths, secrets or media.",
+    ]
+    if remaining is not None:
+        parts.append(f"Remaining wall seconds: {remaining}.")
+    parts.append("Checkpoint JSON: " + json.dumps(checkpoint, separators=(",", ":")))
+    return " ".join(parts)
+
+
+def _finalize_supervisor(
+    run_dir: Path,
+    status: str | None = None,
+    warning: str | None = None,
+    blocker: str | None = None,
+) -> dict:
+    def mutate(m):
+        if status:
+            m["status"] = status
+        if warning:
+            warnings = m.setdefault("warnings", [])
+            if warning not in warnings:
+                warnings.append(warning)
+        if blocker is not None:
+            m["supervisor_blocker"] = blocker
+        elif status in ("completed",):
+            m.pop("supervisor_blocker", None)
+        if m.get("status") not in ("created", "running"):
+            m["finished_at"] = m.get("finished_at") or now_iso()
+        else:
+            m["finished_at"] = now_iso()
+
+    meta = update_run(run_dir, mutate)
+    ledger = LedgerStore(run_dir).read()
+    b = budget.assess(run_dir, meta, ledger, write_pause=False)
+    summary = telemetry.build_summary(run_dir, meta, ledger, b)
+    telemetry.append_metric(
+        run_dir,
+        {"event": "supervisor_end", "status": meta.get("status"), "blocker": blocker},
+    )
+    return {"status": meta.get("status"), "summary": summary, "blocker": blocker}
+
+
+def supervise_run(
+    run_dir: Path,
+    prompt: str,
+    orchestrator: str | None = None,
+    first_info: dict | None = None,
+    segment_runner=None,
+) -> dict:
+    """Long-session supervisor: run bounded cloud segments until terminal or stalled."""
+    run_dir = Path(run_dir)
+    with _supervisor_lock(run_dir):
+        meta = read_json(run_dir / "run.json") or {}
+        caps = meta.get("caps") or {}
+        max_segments = int(caps.get("max_cloud_segments") or 64)
+        inactivity_s = float(caps.get("watchdog_inactivity_s", 900))
+        disk_cap = caps.get("run_disk_mb", 512)
+        segments = 0
+        no_progress = 0
+        last_result = None
+        pending_first = first_info
+        final_override = None
+        journal_fields = {"hours": meta.get("hours"), "deadline_at": meta.get("deadline_at"), "max_segments": max_segments}
+        _journal(run_dir, "supervisor_start", **journal_fields)
+        while segments < max_segments:
+            if budget.has_marker(run_dir, "STOP"):
+                if pending_first:
+                    _kill_and_reap(int(pending_first["pid"]))
+                    pending_first = None
+                final_override = ("stopped", None, None)
+                break
+            gate = _gate(run_dir)
+            if gate:
+                if pending_first:
+                    _kill_and_reap(int(pending_first["pid"]))
+                    pending_first = None
+                warning = None
+                blocker = gate.get("error")
+                if gate.get("error") == "budget_limit":
+                    warning = "budget_limit:" + ",".join(gate.get("limit_reasons") or [])
+                    blocker = "budget_limit"
+                final_override = ("needs_approval", warning, blocker)
+                break
+            meta = read_json(run_dir / "run.json") or {}
+            deadline = budget.deadline_from_meta(meta)
+            if deadline is not None and time.time() >= deadline:
+                if pending_first:
+                    _kill_and_reap(int(pending_first["pid"]))
+                    pending_first = None
+                final_override = ("timed_out", "deadline_reached", "deadline_reached")
+                break
+            disk = snapshot.check_disk_cap(run_dir, disk_cap)
+            if not disk["ok"]:
+                if pending_first:
+                    _kill_and_reap(int(pending_first["pid"]))
+                    pending_first = None
+                budget.make_markers(run_dir, "PAUSE")
+                final_override = ("needs_approval", "disk_limit", "disk_limit")
+                _journal(run_dir, "disk_limit", used_mb=disk["used_mb"], cap_mb=disk["cap_mb"])
+                break
+            requeued = _requeue_interrupted(run_dir)
+            if requeued:
+                _journal(run_dir, "tasks_requeued", count=requeued)
+            try:
+                ledger = LedgerStore(run_dir).read()
+            except Exception:
+                ledger = {"tasks": {}}
+            tasks = list((ledger.get("tasks") or {}).values())
+            if tasks and all(t.get("state") == "completed" for t in tasks):
+                final_override = ("completed", None, None)
+                break
+            if not _has_continuable_work(ledger):
+                states = [t.get("state") for t in tasks]
+                if any(s == "needs_approval" for s in states):
+                    st = "needs_approval"
+                elif any(s == "blocked" for s in states):
+                    st = "blocked"
+                elif any(s == "completed" for s in states):
+                    st = "partial"
+                elif any(s == "review" for s in states):
+                    st = "needs_approval"
+                else:
+                    st = "failed"
+                final_override = (st, None, None)
+                break
+            sig_before = _ledger_signature(ledger)
+            if segments == 0:
+                prompt_use = prompt
+            else:
+                prompt_use = _continuation_prompt(run_dir, meta)
+            write_heartbeat(run_dir, segment=segments + 1, phase="launching")
+            _journal(run_dir, "segment_start", segment=segments + 1)
+            try:
+                if segments == 0 and pending_first is not None:
+                    info = pending_first
+                    pending_first = None
+                elif segment_runner is not None:
+                    info = None
+                else:
+                    info = launch_cloud(run_dir, prompt_use, orchestrator=orchestrator if segments == 0 else None)
+                if segment_runner is not None:
+                    res = segment_runner(prompt_use)
+                else:
+                    waitr = _wait_cloud_segment(run_dir, info, inactivity_s=inactivity_s)
+                    res = finish_cloud(run_dir, waitr, waitr.get("exit_code"))
+            except Exception as exc:
+                res = {"status": "failed", "summary": {}, "wait": {}, "error": type(exc).__name__}
+                _journal(run_dir, "segment_error", segment=segments + 1, error=type(exc).__name__)
+            segments += 1
+            last_result = res
+
+            def mutate_seg(m, n=segments):
+                m["segments"] = max(int(m.get("segments") or 0), n)
+
+            try:
+                update_run(run_dir, mutate_seg)
+            except Exception:
+                pass
+            waitr = res.get("wait") or {}
+            _journal(
+                run_dir,
+                "segment_end",
+                segment=segments,
+                status=res.get("status"),
+                stalled=bool(waitr.get("stalled")),
+                stopped=bool(waitr.get("stopped_by_marker")),
+                timed_out=bool(waitr.get("timed_out")),
+            )
+            write_heartbeat(run_dir, segment=segments, phase="segment_end")
+            try:
+                ledger_after = LedgerStore(run_dir).read()
+            except Exception:
+                ledger_after = {"tasks": {}}
+            sig_after = _ledger_signature(ledger_after)
+            states = [t.get("state") for t in (ledger_after.get("tasks") or {}).values()]
+            if states and all(s == "completed" for s in states):
+                final_override = ("completed", None, None)
+                break
+            if res.get("status") == "stopped" or budget.has_marker(run_dir, "STOP"):
+                final_override = ("stopped", None, None)
+                break
+            if waitr.get("timed_out") or (deadline is not None and time.time() >= deadline):
+                final_override = ("timed_out", "deadline_reached", "deadline_reached")
+                break
+            if waitr.get("stalled"):
+                no_progress += 1
+            elif sig_after == sig_before:
+                no_progress += 1
+            else:
+                no_progress = 0
+            if no_progress >= 2:
+                final_override = ("needs_approval", "no_progress", "no_progress")
+                _journal(run_dir, "no_progress", segments=no_progress)
+                break
+            if not _has_continuable_work(ledger_after):
+                continue
+        else:
+            final_override = ("needs_approval", "max_segments", "max_segments")
+        if final_override:
+            st, warn, blocker = final_override
+        else:
+            st = (last_result or {}).get("status") or "failed"
+            warn = blocker = None
+        if blocker in ("no_progress", "disk_limit", "max_segments", "budget_limit"):
+            budget.make_markers(run_dir, "PAUSE")
+        result = _finalize_supervisor(run_dir, status=st, warning=warn, blocker=blocker)
+        _journal(run_dir, "supervisor_end", status=result.get("status"), segments=segments, blocker=blocker)
+        return result
 
 
 def _gate(run_dir: Path, check_budget: bool = True) -> dict | None:
@@ -1141,10 +1596,12 @@ def add_task_from_cloud(run_dir: Path, args: dict) -> dict:
         dependencies = []
     if not isinstance(dependencies, list) or len(dependencies) > 5 or any(not isinstance(d, str) for d in dependencies):
         return {"ok": False, "error": "invalid_dependencies"}
+    meta = read_json(run_dir / "run.json") or {}
+    max_tasks = int((meta.get("caps") or {}).get("max_tasks") or 8)
     store = LedgerStore(run_dir)
     with store.locked() as ledger:
         tasks = ledger.setdefault("tasks", {})
-        if len(tasks) >= 8:
+        if len(tasks) >= max_tasks:
             return {"ok": False, "error": "too_many_tasks"}
         missing_dep = [d for d in dependencies if d not in tasks]
         if missing_dep:
@@ -1388,6 +1845,28 @@ def close_task(run_dir: Path, task_id: str) -> dict:
             "evidence_refs": list(task.get("evidence_refs") or []),
         }
     telemetry.append_metric(run_dir, {"event": "task_completed", "task_id": task_id, "evidence_ref": pass_evidence})
+    try:
+        meta = read_json(run_dir / "run.json") or {}
+        caps = meta.get("caps") or {}
+        cp = snapshot.create_checkpoint(
+            run_dir,
+            Path(meta["target_path"]),
+            f"after:{task_id}",
+            {"task_id": task_id, "state": "completed"},
+            keep=int(caps.get("checkpoint_keep") or snapshot.DEFAULT_KEEP_CHECKPOINTS),
+        )
+        telemetry.append_metric(
+            run_dir,
+            {
+                "event": "checkpoint_created",
+                "label": cp.get("label"),
+                "checkpoint_id": cp.get("id"),
+                "files": cp.get("copied_files"),
+                "bytes": cp.get("copied_bytes"),
+            },
+        )
+    except (OSError, KeyError, TypeError):
+        telemetry.append_metric(run_dir, {"event": "checkpoint_failed", "task_id": task_id})
     return result
 
 
@@ -1406,11 +1885,27 @@ def status_for_cloud(run_dir: Path) -> dict:
                 if isinstance(stored, dict):
                     item["report"] = stored
         tasks_out.append(item)
+    deadline = budget.deadline_from_meta(meta)
+    now = time.time()
+    hb = read_json(run_dir / "heartbeat.json", None)
+    latest_cp = snapshot.latest_checkpoint(run_dir)
     return {
         "ok": True,
         "run_id": meta.get("run_id"),
         "status": meta.get("status"),
         "orchestrator": (meta.get("orchestrator") or {}).get("role"),
+        "deadline": {
+            "hours": meta.get("hours"),
+            "deadline_at": meta.get("deadline_at"),
+            "remaining_s": round(max(0.0, deadline - now), 1) if deadline is not None else None,
+        },
+        "heartbeat": {
+            "ts": hb.get("ts") if isinstance(hb, dict) else None,
+            "age_s": round(max(0.0, now - float(hb.get("epoch") or 0)), 1) if isinstance(hb, dict) and hb.get("epoch") else None,
+            "segment": hb.get("segment") if isinstance(hb, dict) else None,
+            "phase": hb.get("phase") if isinstance(hb, dict) else None,
+        },
+        "checkpoint": {"id": latest_cp.get("id"), "label": latest_cp.get("label"), "created_at": latest_cp.get("created_at")} if latest_cp else None,
         "budget": {
             "cloud_attempts_used": b["checks"]["cloud_attempts"]["used"],
             "cloud_attempts_cap": b["checks"]["cloud_attempts"]["cap"],
@@ -1436,11 +1931,20 @@ def status_human(run_dir: Path) -> str:
         f"Run: {meta.get('run_id')} [{meta.get('status')}]",
         f"Orchestrator: {(meta.get('orchestrator') or {}).get('route')}",
         f"Target: {meta.get('target_path')}",
+        f"Deadline: {meta.get('deadline_at') or 'none'} (hours={meta.get('hours')})",
         f"Wall: {b['checks']['wall_seconds']['used']}s / {b['checks']['wall_seconds']['cap']}s",
         f"Cloud attempts: {b['checks']['cloud_attempts']['used']} / {b['checks']['cloud_attempts']['cap']}",
         f"Local GPU: {b['checks']['local_gpu_seconds']['used']}s / {b['checks']['local_gpu_seconds']['cap']}s",
         f"Warnings: {', '.join(b['warn_reasons']) or 'none'}",
     ]
+    hb = read_json(run_dir / "heartbeat.json", None)
+    if isinstance(hb, dict):
+        lines.append(f"Heartbeat: {hb.get('ts')} segment={hb.get('segment')} phase={hb.get('phase')}")
+    latest_cp = snapshot.latest_checkpoint(run_dir)
+    if latest_cp:
+        lines.append(f"Checkpoint: {latest_cp.get('id')} label={latest_cp.get('label')} files={latest_cp.get('copied_files')}")
+    if read_json(run_dir / "run.json", {}).get("supervisor_blocker"):
+        lines.append(f"Supervisor blocker: {read_json(run_dir / 'run.json').get('supervisor_blocker')}")
     for task in (ledger.get("tasks") or {}).values():
         lines.append(
             f"- {task['id']} [{task['state']}] role={task['role']} attempts={task.get('attempts',0)} report={task.get('report_ref')} evidence={','.join(task.get('evidence_refs') or []) or '-'}"
@@ -1518,19 +2022,13 @@ def stop_run(run_dir: Path) -> dict:
     return {"ok": True, "run_id": meta.get("run_id"), "stop_marker": True, "signaled": killed}
 
 
-def resume_run(run_dir: Path, user_prompt: str | None = None, orchestrator: str | None = None) -> tuple[dict, str]:
+def prepare_resume(run_dir: Path, user_prompt: str | None = None) -> str:
     meta = read_json(run_dir / "run.json") or {}
     if meta.get("status") == "running":
         raise RuntimeError("run already running")
     budget.clear_markers(run_dir, "STOP")
     budget.clear_markers(run_dir, "PAUSE")
-    with LedgerStore(run_dir).locked() as ledger:
-        for t in (ledger.get("tasks") or {}).values():
-            if t.get("state") == "running":
-                t["state"] = "queued"
-                t["blocker"] = "interrupted"
-                t["updated_at"] = now_iso()
-                add_event(ledger, "task_requeued_resume", task_id=t["id"])
+    _requeue_interrupted(run_dir, event="task_requeued_resume")
     try:
         (run_dir / "control" / "worker_pid").unlink()
     except OSError:
@@ -1541,16 +2039,106 @@ def resume_run(run_dir: Path, user_prompt: str | None = None, orchestrator: str 
         meta = read_json(run_dir / "run.json")
         meta["status"] = "created"
         meta["finished_at"] = None
+        meta.pop("supervisor_blocker", None)
         write_json_private(run_dir / "run.json", meta)
     prompt = (
         "Resume this Hybrid Agent Lab run from the local checkpoint below. "
         "Call status first. Continue only queued or review tasks. Do not replay completed tasks. "
+        "Use dependencies for staged work. "
         "Checkpoint JSON: " + json.dumps(checkpoint, separators=(",", ":")) + "\n"
     )
     if user_prompt:
         prompt += "Additional user instruction: " + user_prompt
+    return prompt
+
+
+def resume_run(run_dir: Path, user_prompt: str | None = None, orchestrator: str | None = None) -> tuple[dict, str]:
+    prompt = prepare_resume(run_dir, user_prompt=user_prompt)
     info = launch_cloud(run_dir, prompt, orchestrator=orchestrator)
     return info, prompt
+
+
+def list_runs(limit: int = 20) -> list[dict]:
+    base = paths.RUNS_DIR
+    if not base.is_dir():
+        return []
+    dirs = []
+    for p in base.iterdir():
+        if not p.is_dir() or p.name.startswith("_") or p.is_symlink():
+            continue
+        if (p / "run.json").is_file():
+            try:
+                dirs.append((p.joinpath("run.json").stat().st_mtime_ns, p))
+            except OSError:
+                continue
+    dirs.sort(key=lambda item: item[0], reverse=True)
+    now = time.time()
+    out = []
+    for _, rd in dirs[: max(1, int(limit))]:
+        meta = read_json(rd / "run.json") or {}
+        try:
+            ledger = LedgerStore(rd).read()
+        except Exception:
+            ledger = {"tasks": {}}
+        states: dict[str, int] = {}
+        for task in (ledger.get("tasks") or {}).values():
+            st = str(task.get("state") or "unknown")
+            states[st] = states.get(st, 0) + 1
+        deadline = budget.deadline_from_meta(meta)
+        hb = read_json(rd / "heartbeat.json", None)
+        out.append(
+            {
+                "run_id": meta.get("run_id") or rd.name,
+                "status": meta.get("status"),
+                "orchestrator": (meta.get("orchestrator") or {}).get("route"),
+                "hours": meta.get("hours"),
+                "deadline_at": meta.get("deadline_at"),
+                "remaining_s": round(max(0.0, deadline - now), 1) if deadline is not None else None,
+                "tasks": len(ledger.get("tasks") or {}),
+                "states": states,
+                "stop_requested": (rd / "STOP").exists(),
+                "heartbeat_at": hb.get("ts") if isinstance(hb, dict) else None,
+                "updated_at": meta.get("updated_at"),
+                "target_path": meta.get("target_path"),
+            }
+        )
+    return out
+
+
+def collect_logs(run_dir: Path, tail: int = 100) -> list[dict]:
+    entries: list[dict] = []
+    ledger = read_json(Path(run_dir) / "ledger.json", None)
+    if isinstance(ledger, dict):
+        for ev in ledger.get("events") or []:
+            if isinstance(ev, dict):
+                item = {"source": "ledger"}
+                item.update(ev)
+                entries.append(item)
+    journal_path = Path(run_dir) / "logs" / "journal.jsonl"
+    if journal_path.is_file():
+        for line in journal_path.read_text(encoding="utf-8", errors="replace").splitlines()[-max(1, tail) :]:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                item = {"source": "journal"}
+                item.update(ev)
+                entries.append(item)
+    metrics_path = Path(run_dir) / "metrics.jsonl"
+    if metrics_path.is_file():
+        for line in metrics_path.read_text(encoding="utf-8", errors="replace").splitlines()[-max(1, tail) :]:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                item = {"source": "metrics"}
+                item.update(ev)
+                entries.append(item)
+    entries.sort(key=lambda e: str(e.get("ts") or e.get("time") or ""))
+    cleaned = [telemetry._clean(e) for e in entries[-max(1, int(tail)) :]]
+    return cleaned
 
 
 def finalize_existing_run(run_dir: Path) -> dict:

@@ -1,0 +1,19 @@
+# Benchmark task: fix a bug with a hidden regression test.
+# The worker sees the fixture; the hidden test lives in acceptance/ and is
+# read-only to the worker. Acceptance is frozen before the run.
+
+[task]
+id = "bugfix-hidden-regression"
+title = "Fix add() so the hidden regression test passes"
+requirement_ids = ["R6"]
+difficulty = "small"
+offline = true
+
+[fixture]
+path = "fixture"
+copy = ["calc.py"]
+
+[acceptance]
+commands = ["python3 -m unittest discover -s acceptance -v"]
+hidden = ["acceptance/test_calc.py"]
+worker_may_not_modify = ["acceptance"]

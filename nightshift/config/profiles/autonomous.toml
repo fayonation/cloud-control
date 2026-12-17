@@ -1,0 +1,17 @@
+# Autonomous profile: bounded recovery, watchdog, checkpoints, escalation allowed.
+[profile]
+name = "autonomous"
+models = ["deepseek"]
+skills = ["overnight-execution", "handoff"]
+rtk = false
+escalation = true
+max_attempts = 3
+alternatives = 2
+watchdog = true
+checkpoint_every_task = true
+
+[budgets]
+worker_memory_gib = 8
+worker_cpus = 4
+run_hours = 8
+inactivity_s = 900

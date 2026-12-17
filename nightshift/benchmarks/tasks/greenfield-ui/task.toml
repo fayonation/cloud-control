@@ -1,0 +1,19 @@
+# Benchmark task: greenfield responsive UI with a design brief and visual gate.
+
+[task]
+id = "greenfield-ui"
+title = "Build a small landing page from the design brief"
+requirement_ids = ["R6"]
+difficulty = "medium"
+offline = true
+visual_gate = true
+
+[fixture]
+path = "fixture"
+copy = ["index.html", "design-brief.md"]
+
+[acceptance]
+commands = ["python3 verification/trusted/ui_check.py fixture/index.html"]
+hidden = ["verification/trusted/ui_check.py"]
+worker_may_not_modify = ["verification/trusted"]
+visual = "required"

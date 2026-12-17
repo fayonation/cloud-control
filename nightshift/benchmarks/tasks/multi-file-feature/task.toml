@@ -1,0 +1,17 @@
+# Benchmark task: multi-file feature with a frozen acceptance contract.
+
+[task]
+id = "multi-file-feature"
+title = "Add a greet(name) function in app/greet.py and wire it into app/main.py"
+requirement_ids = ["R6"]
+difficulty = "medium"
+offline = true
+
+[fixture]
+path = "fixture"
+copy = ["app"]
+
+[acceptance]
+commands = ["python3 -m unittest discover -s acceptance -v"]
+hidden = ["acceptance/test_greet.py"]
+worker_may_not_modify = ["acceptance"]

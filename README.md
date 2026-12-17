@@ -1,7 +1,9 @@
 # Hybrid Agent Lab — workstation orchestration pilot
 
 A minimal, reversible pilot: a cheap cloud OpenCode orchestrator (MiMo or Hy4) manages
-sanitized tasks through a local MCP boundary while local Qwen4 / DeepSeek do the work.
+sanitized tasks through a local MCP boundary while local Qwen4 (Basalt NVFP4 default) /
+DeepSeek do the work. It runs short trials or supervised long sessions (hour deadline,
+automatic continuation, watchdog, checkpoints and review-only export).
 Pilot folder (local checkout used in examples): `~/ai-workspace/projects/hybrid-agent-lab`.
 
 No global OpenCode config, systemd service, package install, model download or model
@@ -40,6 +42,13 @@ $HOME/ai-workspace/projects/hybrid-agent-lab/bin/hybrid run \
   --prompt "Create answer.txt containing 42 in the workspace." \
   --wall-seconds 1800
 
+# long session (default 8 h in long_session, max 24 h): supervisor keeps
+# launching bounded cloud segments until done, blocked, stalled or deadline
+$HOME/ai-workspace/projects/hybrid-agent-lab/bin/hybrid run \
+  --target /path/to/approved-workspace \
+  --hours 8 \
+  --prompt "Complete the project; plan staged tasks with dependencies."
+
 # optional operator-prefilled task list (trusted JSON) is still supported
 $HOME/ai-workspace/projects/hybrid-agent-lab/bin/hybrid run \
   --target /path/to/approved-workspace \
@@ -48,21 +57,39 @@ $HOME/ai-workspace/projects/hybrid-agent-lab/bin/hybrid run \
 ```
 
 `--orchestrator hy4` selects the same contract with `opencode-go/hy4-flash`.
-The default budget profile for `run` is `first_trial` (approved 2026-12-17); `--budget-profile setup_smoke` remains available and caps can be tightened
-with `--cloud-usd`, `--cloud-attempts`, `--wall-seconds`, `--local-gpu-seconds`.
+The default budget profile for `run` is `first_trial` (approved 2026-12-17) unless
+`--hours` is passed; `--hours H` (0 < H <= 24) selects the owner-requested `long_session`
+profile (approved 2026-12-18: 8 h default wall, 4x first_trial cloud/local caps, max 24
+tasks, 2048 MB run disk cap) and sets wall_seconds to H*3600. `--budget-profile
+setup_smoke` remains available and caps can be tightened with `--cloud-usd`,
+`--cloud-attempts`, `--wall-seconds`, `--local-gpu-seconds`; a shorter profile cannot be
+extended past its max hours.
+
+`run` and `resume` are supervised long-session controllers: they launch bounded cloud
+orchestrator segments, requeue interrupted running tasks, pass only a sanitized ledger
+checkpoint to the next segment and never replay completed tasks. A deadline is persisted
+in `run.json` + `deadline.json` and is kept (not extended) on resume. A non-blocking
+`supervisor.lock` prevents duplicate supervisors; `heartbeat.json` and
+`logs/journal.jsonl` record progress; a no-progress watchdog stops only the pilot-owned
+cloud process after `watchdog_inactivity_s` (900 s default) and two consecutive no-progress
+segments end the run as `needs_approval` with blocker `no_progress`. Workspace baseline +
+bounded checkpoints (newest `checkpoint_keep`, default 3) live under the run directory.
 
 The launcher prints an activation acknowledgement with team, run ID, orchestrator route,
-budget, target path and pilot path before starting.
+budget profile/hours/deadline, target path and pilot path before starting.
 
 ## Inspect, stop, resume, report
 
 ```bash
-bin/hybrid status --run-id latest            # human summary (add --json for machine output)
+bin/hybrid status --run-id latest            # human summary incl deadline/heartbeat/checkpoint (--json for machine output)
 bin/hybrid status --run-id <id> --json
+bin/hybrid list                              # recent runs with states, deadline, heartbeat, stop marker
+bin/hybrid logs --run-id <id> --tail 100     # bounded sanitized ledger/journal/metrics tail
 bin/hybrid stop --run-id <id>                # writes STOP/control STOP, signals only pilot-owned process
 bin/hybrid approve --run-id <id> --task-id <task> --note "owner approved retry"  # record decision + requeue needs_approval
 bin/hybrid resume --run-id <id> --prompt "Continue queued/review tasks only."
 bin/hybrid report --run-id <id>              # writes/prints runs/<id>/summary.md
+bin/hybrid export --run-id <id>              # review-only diff/new-files/manifest under runs/<id>/export
 bin/hybrid doctor                            # read-only config/tool/registry checks
 bin/hybrid visual-smoke                      # synthetic local image + deterministic video QA
 bin/hybrid cleanup-model                     # stop only a model loaded by this pilot, if idle
@@ -105,14 +132,34 @@ For natural-language planning it may call `add_task` with bounded goal/acceptanc
 deterministic workspace commands (relative paths only; shell commands run inside the
 same restricted Bubblewrap workspace, never with host home/credentials).
 
+## Two modes in this repository
+
+- **Hybrid Agent Lab (`bin/hybrid`)** — cloud orchestrator (MiMo/Hy4) + local Qwen4
+  Basalt NVFP4 / DeepSeek workers. Runs short trials or supervised long sessions with
+  `--hours` (owner-requested `long_session` profile, auto-continuation, deadline,
+  watchdog, checkpoints, logs/list/export).
+- **Night Shift (`bin/nightshift`, full controller in `nightshift/`)** — the complete
+  isolated Night Shift controller: filtered source copy, offline/Pi/OpenCode harnesses,
+  per-task stage gates, media approval/review/gallery and its own config/policy/tests.
+  Its shared skill is `~/.agents/skills/nightshift/SKILL.md` (reads the integrated
+  `nightshift/skills/nightshift`).
+- Both live in this single repo/checkout. The former standalone
+  `projects/nightshift-lab` checkout is archived under
+  `~/.agents/savepoints/20261218-nightshift-lab-standalone-pre-integration`; the old
+  path is a symlink alias to `nightshift/` for existing references. You can use either
+  mode or both; avoid editing the same target working tree concurrently unless split
+  or sequential. "Hybrid Agent Lab nightshift mode" means the Hybrid Lab long-session
+  (`--hours`) supervisor; "Night Shift" / the `nightshift` skill means the isolated
+  controller in `nightshift/`.
+
 ## Roles and routing
 
 - `hybrid-mimo`: MiMo V2.6 Flash, `opencode-go/mimo-v2.6-flash` (primary)
 - `hybrid-hy4`: Hy4 Flash, `opencode-go/hy4-flash` (selectable primary)
 - `glm-escalation`: GLM-5.3 Flash, `opencode-go/glm-5.3-flash` (defined, requires separate approval; not live-called)
-- `qwen4-worker`: local Qwen4, resident-bound `bifrost-local/bifrost--qwen4-35b-a3b-ud-q4-k-xl`
+- `qwen4-worker`: local Qwen4 Basalt NVFP4 default (35B A3B), resident-bound `bifrost-local/bifrost--qwen4-35b-a3b-nvfp4-basalt-ram` (~339/800/483 tok/s chat/code/JSON; old Strata UD-Q4_K_XL is fallback only)
 - `deepseek-reviewer`: local DeepSeek 1214 Fast, resident-bound `bifrost-local/bifrost--deepseek-v4.1-flash-1214-xolotl-fast`
-- `visual-reviewer`: local Qwen4 pixel review via Bifrost with positive control
+- `visual-reviewer`: local Qwen4 Basalt balanced variant, resident-bound `bifrost-local/bifrost--qwen4-35b-a3b-nvfp4-basalt` (vision-shape control passes; lower cgroup peak), pixel review via Bifrost with positive control
 
 Local role IDs fail closed with `model_not_loaded`/`resident_mismatch` if the wrong
 resident is loaded. Before a local task the controller checks capacity/admission, refuses
@@ -155,6 +202,9 @@ stops only a pilot-loaded model with `cleanup-model` when admission is idle.
 3. Remove pilot-owned folder only with owner approval:
    `$HOME/ai-workspace/projects/hybrid-agent-lab`.
 4. Remove disposable synthetic fixtures under `/tmp/opencode/hybrid-*` (scratch only).
+   New `runs/<id>/baseline`, `checkpoints/`, `export/`, `deadline.json`, `heartbeat.json`,
+   `supervisor.lock`, and `logs/journal.jsonl` are local run data under the ignored
+   `runs/` folder and are removed only with owner approval.
 5. No global OpenCode config backups exist because no global file was edited. Ordinary
    OpenCode sessions/config remain as they were; pilot cloud sessions were created with
    `--archived` under a neutral `/tmp/opencode/hybrid-cloud-cwd` location and reuse

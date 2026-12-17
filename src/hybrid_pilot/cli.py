@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
 from pathlib import Path
 
-from . import budget, controller, paths, resources, visual
+from . import budget, controller, paths, resources, snapshot, visual
 from .paths import CONFIG_DIR, OPENCODE_DIR, PILOT_ROOT, ensure_private_dir, read_json, resolve_run_dir
 
 
@@ -20,13 +21,36 @@ def cmd_run(args) -> int:
     if not target.is_dir():
         print(f"error: target workspace not found: {target}", file=sys.stderr)
         return 2
-    caps = budget.load_profile(args.budget_profile)
+    profile = args.budget_profile or ("long_session" if args.hours is not None else "first_trial")
+    try:
+        caps = budget.load_profile(profile)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    max_hours = caps.get("max_hours")
+    if max_hours is None and isinstance(caps.get("wall_seconds"), (int, float)):
+        max_hours = float(caps["wall_seconds"]) / 3600.0
+    if args.hours is not None:
+        if not math.isfinite(args.hours) or args.hours <= 0 or args.hours > 24:
+            print("error: --hours must be greater than 0 and at most 24", file=sys.stderr)
+            return 2
+        if isinstance(max_hours, (int, float)) and args.hours > float(max_hours) + 1e-9:
+            print(
+                f"error: --hours {args.hours:g} exceeds budget profile {profile} max {float(max_hours):g}h",
+                file=sys.stderr,
+            )
+            return 2
+        caps["hours"] = args.hours
+        caps["wall_seconds"] = int(round(args.hours * 3600))
+    else:
+        caps.setdefault("hours", round(float(caps.get("wall_seconds") or 0) / 3600.0, 3))
     if args.cloud_usd is not None:
         caps["cloud_usd"] = args.cloud_usd
     if args.cloud_attempts is not None:
         caps["cloud_attempts"] = args.cloud_attempts
     if args.wall_seconds is not None:
         caps["wall_seconds"] = args.wall_seconds
+        caps["hours"] = round(float(args.wall_seconds) / 3600.0, 3)
     if args.local_gpu_seconds is not None:
         caps["local_gpu_seconds"] = args.local_gpu_seconds
     orch_cfg = (controller.load_roles().get("cloud") or {}).get(args.orchestrator) or {}
@@ -42,10 +66,12 @@ def cmd_run(args) -> int:
         print("Team: hybrid-agent-lab")
         print(f"Orchestrator: {args.orchestrator} ({orch_cfg.get('route')})")
         print(f"Run ID: {paths.new_run_id()}")
+        print(f"Budget profile: {profile}")
         print(
             f"Budget: cloud_usd<={caps.get('cloud_usd')} cloud_attempts<={caps.get('cloud_attempts')} "
             f"wall_seconds<={caps.get('wall_seconds')} local_gpu_seconds<={caps.get('local_gpu_seconds')} renders<={caps.get('renders')}"
         )
+        print(f"Hours: {caps.get('hours')} (profile max {max_hours}h)")
         print(f"Target: {target}")
         print(f"Pilot: {PILOT_ROOT}")
         if args.host_access:
@@ -75,16 +101,22 @@ def cmd_run(args) -> int:
     print("Team: hybrid-agent-lab")
     print(f"Orchestrator: {meta['orchestrator']['name']} ({meta['orchestrator']['route']})")
     print(f"Run ID: {meta['run_id']}")
+    print(f"Budget profile: {profile}")
     print(
         f"Budget: cloud_usd<={caps.get('cloud_usd')} cloud_attempts<={caps.get('cloud_attempts')} "
         f"wall_seconds<={caps.get('wall_seconds')} local_gpu_seconds<={caps.get('local_gpu_seconds')} renders<={caps.get('renders')}"
     )
+    print(f"Hours: {meta.get('hours')} deadline={meta.get('deadline_at')}")
     print(f"Target: {meta['target_path']}")
     print(f"Pilot: {PILOT_ROOT}")
     if meta.get("host_access"):
         print("Host access: approved host-level mode enabled for workers")
     sys.stdout.flush()
-    result = controller.launch_cloud_and_wait(run_dir, prompt)
+    try:
+        result = controller.supervise_run(run_dir, prompt, orchestrator=args.orchestrator)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(f"Run status: {result['status']}")
     print(f"Summary: {run_dir / 'summary.md'}")
     for row in result["summary"]["tasks"]["rows"]:
@@ -134,15 +166,47 @@ def cmd_resume(args) -> int:
             print(f"Run ID: {read_json(run_dir / 'run.json', {}).get('run_id')}")
             print("Checkpoint: " + json.dumps(controller.sanitized_checkpoint(ledger), sort_keys=True))
             return 0
-        info, prompt = controller.resume_run(run_dir, user_prompt=args.prompt, orchestrator=args.orchestrator)
+        prompt = controller.prepare_resume(run_dir, user_prompt=args.prompt)
         print("Hybrid Agent Lab resume")
         print(f"Run ID: {read_json(run_dir / 'run.json', {}).get('run_id')}")
         print("Team: hybrid-agent-lab")
         sys.stdout.flush()
-        result = controller.wait_launched(run_dir, info)
+        result = controller.supervise_run(run_dir, prompt, orchestrator=args.orchestrator)
         print(f"Run status: {result['status']}")
         print(f"Summary: {run_dir / 'summary.md'}")
         return 0 if result["status"] == "completed" else 2
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_logs(args) -> int:
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+        for entry in controller.collect_logs(run_dir, tail=args.tail):
+            print(json.dumps(entry, sort_keys=True))
+        return 0
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_list(args) -> int:
+    _print_json(controller.list_runs(limit=args.limit))
+    return 0
+
+
+def cmd_export(args) -> int:
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+        meta = read_json(run_dir / "run.json", {}) or {}
+        target = Path(str(meta.get("target_path") or ""))
+        if not str(meta.get("target_path") or "") or not target.is_dir():
+            print("error: target workspace missing", file=sys.stderr)
+            return 2
+        res = snapshot.export_run(run_dir, target)
+        _print_json(res)
+        return 0 if res.get("ok") else 2
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -272,7 +336,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--prompt", default=None, help="instruction for the cloud orchestrator")
     r.add_argument("--orchestrator", choices=["mimo", "hy4"], default="mimo")
     r.add_argument("--task-file", default=None, help="operator-approved JSON task list")
-    r.add_argument("--budget-profile", default="first_trial")
+    r.add_argument("--budget-profile", default=None, help="budget profile (default first_trial; long_session when --hours is set)")
+    r.add_argument("--hours", type=float, default=None, help="wall-clock hours budget (0 < H <= 24; long-session deadline)")
     r.add_argument("--host-access", action="store_true", help="approved host-level mode: expose Docker/Tailscale sockets to local workers and mount target at its real host path")
     r.add_argument("--cloud-usd", type=float, default=None)
     r.add_argument("--cloud-attempts", type=int, default=None)
@@ -308,6 +373,19 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--run-id", default=None)
     rp.add_argument("--json", action="store_true")
     rp.set_defaults(func=cmd_report)
+
+    lg = sub.add_parser("logs", help="print a bounded sanitized local event tail for a run")
+    lg.add_argument("--run-id", default=None)
+    lg.add_argument("--tail", type=int, default=100)
+    lg.set_defaults(func=cmd_logs)
+
+    ls = sub.add_parser("list", help="list recent local lab runs")
+    ls.add_argument("--limit", type=int, default=20)
+    ls.set_defaults(func=cmd_list)
+
+    ex = sub.add_parser("export", help="write a review-only workspace diff/export for a run")
+    ex.add_argument("--run-id", default=None)
+    ex.set_defaults(func=cmd_export)
 
     d = sub.add_parser("doctor", help="read-only pilot checks")
     d.set_defaults(func=cmd_doctor)

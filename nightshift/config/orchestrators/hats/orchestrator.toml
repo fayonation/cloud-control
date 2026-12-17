@@ -1,0 +1,16 @@
+# Hats orchestrator settings. Trusted controller stays authoritative over completion.
+[orchestrators]
+name = "hats"
+binary = "hats"
+pinned_version = "unverified"
+auto_commit = false
+auto_push = false
+auto_checkpoint = false
+unsafe_integrations = false
+trusted_controller_authoritative = true
+nested = false
+
+[hats]
+command = ["hats", "run"]
+# Flags are a template; doctor marks them unverified until tested.
+flags_verified = false

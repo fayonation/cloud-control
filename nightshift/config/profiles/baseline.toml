@@ -1,0 +1,14 @@
+# Baseline profile: one worker, one model, minimal skills, no escalation.
+[profile]
+name = "baseline"
+models = ["deepseek"]
+skills = []
+rtk = false
+escalation = false
+max_attempts = 3
+alternatives = 2
+
+[budgets]
+worker_memory_gib = 8
+worker_cpus = 4
+run_hours = 8

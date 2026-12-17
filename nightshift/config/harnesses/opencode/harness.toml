@@ -1,0 +1,23 @@
+# OpenCode harness settings. Pinned version is detected at runtime, never assumed.
+[harnesses]
+name = "opencode"
+binary = "opencode"
+pinned_version = "2.4.2"
+version_detected = "2.4.2"
+schema = "v2"
+# v2 uses agents/permissions/shell; legacy uses agent/permission/bash.
+v2_keys = ["agents", "permissions", "shell"]
+legacy_keys = ["agent", "permission", "bash"]
+steps_default = 0
+steps_high = 256
+yolo_on_host = false
+auto_commit = false
+isolated_home = true
+env_allowlist = ["PATH", "HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "TMPDIR", "LANG", "TERM", "NO_COLOR"]
+
+[opencode]
+command = ["opencode", "run", "--format", "json"]
+model_flag = "--model"
+dir_flag = "--dir"
+# Flags above are a template; doctor marks them unverified until tested.
+flags_verified = false

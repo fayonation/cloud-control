@@ -55,7 +55,23 @@ def build_xdg_config(
         _copy_file(plugin_src, plugins_dir / plugin_src.name)
 
     roles = load_roles()
+    local_roles = roles.get("local") or {}
     key_path = "/run/hybrid/local.key" if sandbox else str(LOCAL_KEY_PATH)
+    model_map: dict[str, dict] = {}
+    for role_name, cfg in local_roles.items():
+        if not isinstance(cfg, dict) or not cfg.get("model"):
+            continue
+        mid = str(cfg["model"])
+        model_map[mid] = {
+            "modelID": mid,
+            "name": f"Bifrost local {role_name} (resident-bound)",
+            "limit": {"context": 262144, "output": 16384},
+        }
+    model_map["bifrost"] = {
+        "modelID": "bifrost",
+        "name": "Bifrost local primary resident",
+        "limit": {"context": 262144, "output": 16384},
+    }
     config = {
         "$schema": "https://opencode.ai/config.json",
         "compaction": {"auto": False, "background": False},
@@ -71,27 +87,10 @@ def build_xdg_config(
                     "apiKey": "{file:" + key_path + "}",
                 },
                 "headers": {"x-bf-passthrough-extra-params": "true"},
-                "models": {
-                    "bifrost--qwen4-35b-a3b-ud-q4-k-xl": {
-                        "modelID": "bifrost--qwen4-35b-a3b-ud-q4-k-xl",
-                        "name": "Bifrost local Qwen4 worker (resident-bound)",
-                        "limit": {"context": 262144, "output": 16384},
-                    },
-                    "bifrost--deepseek-v4.1-flash-1214-xolotl-fast": {
-                        "modelID": "bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
-                        "name": "Bifrost local DeepSeek reviewer (resident-bound)",
-                        "limit": {"context": 262144, "output": 16384},
-                    },
-                    "bifrost": {
-                        "modelID": "bifrost",
-                        "name": "Bifrost local primary resident",
-                        "limit": {"context": 262144, "output": 16384},
-                    },
-                },
+                "models": dict(sorted(model_map.items())),
             }
         },
     }
-    roles = load_roles()
     if session_role == "cloud":
         orch = (roles.get("cloud") or {}).get(orchestrator) or {}
         config["default_agent"] = orch.get("agent") or "hybrid-mimo"
@@ -115,12 +114,10 @@ def build_xdg_config(
         }
     else:
         config["mcp"] = {"servers": {}}
-        if session_role == "worker":
-            config["default_agent"] = "qwen4-worker"
-            config["model"] = "bifrost-local/bifrost--qwen4-35b-a3b-ud-q4-k-xl"
-        else:
-            config["default_agent"] = "deepseek-reviewer"
-            config["model"] = "bifrost-local/bifrost--deepseek-v4.1-flash-1214-xolotl-fast"
+        role_name = "qwen4-worker" if session_role == "worker" else "deepseek-reviewer"
+        role_cfg = local_roles.get(role_name) or {}
+        config["default_agent"] = role_cfg.get("agent") or role_name
+        config["model"] = role_cfg.get("route") or ""
     write_json_private(cfg_dir / "opencode.json", config, 0o600)
     return cfg_dir
 

@@ -1,0 +1,40 @@
+# Lab configuration. No secrets, no host paths outside the lab root.
+[lab]
+name = "nightshift-lab"
+root = "." # resolved against the controller checkout, never the calling project
+mode = "isolated-experiment"
+
+[budgets]
+worker_memory_gib = 8
+worker_cpus = 4
+worker_tasks = 256
+run_disk_gib = 10
+log_max_mib = 50
+browser_timeout_s = 120
+inactivity_s = 900
+attempts_per_approach = 3
+alternative_approaches = 2
+run_hours_default = 8
+final_reserve_minutes = 15
+
+[deadline]
+monotonic = true
+persist_absolute = true
+
+[network]
+allow = ["inference-relay", "preview-localhost"]
+deny = ["internet", "host-lan", "cloud-apis", "bifrost-admin"]
+
+[cleanup]
+require_preview = true
+require_explicit_selection = true
+forbid_wildcards = true
+forbid_global_prune = true
+
+[verification]
+trusted_tests_read_only_to_worker = true
+accept_agent_written_flags = false
+visual_review_required_when_ui = true
+
+[media]
+output_root = "~/Desktop/Visual AI Outputs/NightShift"

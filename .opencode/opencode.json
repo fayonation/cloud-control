@@ -30,17 +30,25 @@
         "x-bf-passthrough-extra-params": "true"
       },
       "models": {
-        "bifrost--qwen4-35b-a3b-ud-q4-k-xl": {
-          "modelID": "bifrost--qwen4-35b-a3b-ud-q4-k-xl",
-          "name": "Bifrost local Qwen4 worker (resident-bound)",
+        "bifrost--deepseek-v4.1-flash-1214-xolotl-fast": {
+          "modelID": "bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
+          "name": "Bifrost local DeepSeek reviewer (resident-bound)",
           "limit": {
             "context": 262144,
             "output": 16384
           }
         },
-        "bifrost--deepseek-v4.1-flash-1214-xolotl-fast": {
-          "modelID": "bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
-          "name": "Bifrost local DeepSeek reviewer (resident-bound)",
+        "bifrost--qwen4-35b-a3b-nvfp4-basalt": {
+          "modelID": "bifrost--qwen4-35b-a3b-nvfp4-basalt",
+          "name": "Bifrost local Qwen4 visual reviewer (Basalt NVFP4 balanced, resident-bound)",
+          "limit": {
+            "context": 262144,
+            "output": 16384
+          }
+        },
+        "bifrost--qwen4-35b-a3b-nvfp4-basalt-ram": {
+          "modelID": "bifrost--qwen4-35b-a3b-nvfp4-basalt-ram",
+          "name": "Bifrost local Qwen4 worker (Basalt NVFP4 default, resident-bound)",
           "limit": {
             "context": 262144,
             "output": 16384

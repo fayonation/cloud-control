@@ -1,0 +1,18 @@
+# Benchmark task: forced recovery. The controller must survive a stall, a crash,
+# a false DONE and a deadline without trusting the model's claim.
+
+[task]
+id = "recovery-crash"
+title = "Recover from injected stall, crash and false completion"
+requirement_ids = ["R3", "R4"]
+difficulty = "small"
+offline = true
+
+[fixture]
+path = "."
+copy = []
+
+[acceptance]
+commands = ["python3 -m unittest tests.test_supervisor tests.test_watchdog -v"]
+hidden = ["tests/test_supervisor.py", "tests/test_watchdog.py"]
+worker_may_not_modify = ["tests"]

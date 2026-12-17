@@ -1,0 +1,7 @@
+#!/bin/sh
+# Single CLI entry point. Works from a normal terminal and from a Paradev terminal.
+set -eu
+ROOT=$(CDPATH= cd -- "$(/usr/bin/dirname -- "$(/usr/bin/readlink -f -- "$0")")/.." && pwd -P)
+export NIGHTSHIFT_LAB="$ROOT" PATH=/usr/bin:/bin
+umask 077
+exec /usr/bin/python3 -IB -c 'import sys; sys.path.insert(0,sys.argv.pop(1)); from nightshift.cli import main; sys.exit(main())' "$ROOT/src" "$@"

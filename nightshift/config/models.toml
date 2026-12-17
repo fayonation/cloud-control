@@ -1,0 +1,48 @@
+# Model registry. Values marked measured are from real probes; unmeasured stay null.
+# No API keys, no cloud fallback, no engine-switcher management from the worker.
+
+[meta]
+measured_on = "2026-12-15"
+probe = "experiments/preflight-2026-12-15.md"
+note = "Plan assumed DeepSeek ~38 tok/s and Qwen4 ~150 tok/s; both re-measured after the owner's system change."
+
+[models.deepseek]
+engine = "bifrost-local"
+endpoint = "http://127.0.0.1:18078/v1"
+model_id = "bifrost"
+key_path = "~/.local/share/bifrost-local/app-keys/opencode-local-llama.key"
+served_name = "DeepSeek V4.1 Flash — Fast (DSpark)"
+measured_tok_s = 34.4
+measured_note = "512 completion tokens in 14.88 s wall time (34.4 tok/s) through Bifrost /v1/chat/completions on 2026-12-15; single stream, warm."
+assumed_tok_s = 38.0
+cloud_fallback = false
+vision = "unverified"
+tool_calls = "unverified"
+
+[models.qwen]
+engine = "strata"
+endpoint = "http://127.0.0.1:18080/v1"
+model_id = "qwen4-35b-a3b-heretic-v2-ud-q4-k-xl"
+measured_tok_s = 198.1
+measured_note = "Owner registry row: 198.1 tok/s median (176-214) solo, 2.2K prompt, MTP on, 262144 ctx; not currently served through Bifrost."
+assumed_tok_s = 150.0
+served_through_bifrost = false
+requires_switch = true
+cloud_fallback = false
+vision = "unverified"
+tool_calls = "unverified"
+
+[profiles.deepseek]
+models = ["deepseek"]
+review_model = "deepseek"
+note = "Same model in fresh context for review; deterministic tests are the gate."
+
+[profiles.qwen]
+models = ["qwen"]
+review_model = "qwen"
+note = "Routine tasks, UI, tests, docs; requires the owner to load Qwen4 through existing infrastructure."
+
+[profiles.hybrid]
+models = ["qwen", "deepseek"]
+escalation = "deepseek"
+note = "Qwen4 routine, DeepSeek for architecture/bugs/after repeated failure; sequential routing only, no simultaneous load."

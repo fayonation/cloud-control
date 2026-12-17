@@ -13,7 +13,8 @@ from .telemetry import append_metric
 
 OWNED_STATE = RUNS_DIR / "_state" / "owned_resident.json"
 PILOT_MODEL_IDS = {
-    "qwen4-35b-a3b-ud-q4-k-xl",
+    "qwen4-35b-a3b-nvfp4-basalt-ram",
+    "qwen4-35b-a3b-nvfp4-basalt",
     "deepseek-v4.1-flash-1214-xolotl-fast",
 }
 

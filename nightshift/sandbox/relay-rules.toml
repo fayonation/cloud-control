@@ -1,0 +1,21 @@
+# Narrow relay contract. The worker has no network namespace; it reaches the
+# host Bifrost through a Unix socket owned by the trusted relay.
+# Anything not listed here is refused before forwarding.
+
+[relay]
+transport = "unix-socket"
+socket = ".runtime/relay.sock"
+upstream = "http://127.0.0.1:18078/v1"
+methods = ["GET", "POST"]
+paths = ["/v1/models", "/v1/chat/completions"]
+models = ["bifrost"]
+max_body_bytes = 262144
+max_completion_tokens = 4096
+forbidden = ["/v1/admin", "/v1/config", "/v1/keys", "/v1/providers", "/metrics", "/health"]
+
+[network]
+worker_net = "none"
+dns = "none"
+internet = "deny"
+host_lan = "deny"
+cloud_apis = "deny"

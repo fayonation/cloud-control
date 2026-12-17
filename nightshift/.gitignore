@@ -1,0 +1,16 @@
+# Lab-owned runtime state. Never committed.
+.runtime/
+.recovery/
+.env*
+*.key
+*.pem
+*.p12
+experiments/results/*
+!experiments/results/README.md
+experiments/canary-fixture-*/
+runs/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.egg-info/

@@ -199,7 +199,7 @@ class ResourceTests(TempEnvMixin, unittest.TestCase):
         cap = {"gpu": {"free_mib": 14000}, "ram": {"available_mib": 50000}, "admission": {}, "residents": []}
         with mock.patch.object(resources, "local_model_capacity", return_value=cap), \
              mock.patch.object(resources, "admission_status", return_value={"paused": False, "active_slots": 0, "queue": 0}), \
-             mock.patch.object(resources, "resident_ids", side_effect=[[], ["qwen4-35b-a3b-ud-q4-k-xl"]]), \
+             mock.patch.object(resources, "resident_ids", side_effect=[[], ["qwen4-35b-a3b-nvfp4-basalt-ram"]]), \
              mock.patch.object(resources, "write_owned") as wo, \
              mock.patch.object(resources, "_run", return_value=(0, "ok", "")) as run:
             res = resources.ensure_role_ready(run_dir, meta["run_id"], "qwen4-worker")
@@ -209,7 +209,7 @@ class ResourceTests(TempEnvMixin, unittest.TestCase):
         wo.assert_called_once()
         with mock.patch.object(resources, "local_model_capacity", return_value=cap), \
              mock.patch.object(resources, "admission_status", return_value={"paused": False, "active_slots": 0, "queue": 0}), \
-             mock.patch.object(resources, "resident_ids", return_value=["qwen4-35b-a3b-ud-q4-k-xl"]), \
+             mock.patch.object(resources, "resident_ids", return_value=["qwen4-35b-a3b-nvfp4-basalt-ram"]), \
              mock.patch.object(resources, "_run") as run:
             res2 = resources.ensure_role_ready(run_dir, meta["run_id"], "qwen4-worker")
         self.assertTrue(res2["ok"])
@@ -251,7 +251,7 @@ class ControllerTests(TempEnvMixin, unittest.TestCase):
 
     def _patch_resources(self):
         stack = contextlib.ExitStack()
-        stack.enter_context(mock.patch.object(resources, "ensure_role_ready", return_value={"ok": True, "registry_id": "qwen4-35b-a3b-ud-q4-k-xl", "route": "bifrost-local/x"}))
+        stack.enter_context(mock.patch.object(resources, "ensure_role_ready", return_value={"ok": True, "registry_id": "qwen4-35b-a3b-nvfp4-basalt-ram", "route": "bifrost-local/x"}))
         stack.enter_context(mock.patch.object(resources, "acquire_lease", return_value={"decision": "admitted", "lease_id": "L-1"}))
         rel = stack.enter_context(mock.patch.object(resources, "release_lease"))
         return stack, rel

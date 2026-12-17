@@ -1,0 +1,62 @@
+# Trusted policy. Read-only to workers. The sandbox is the real boundary;
+# this file is a secondary layer and an audit source, never a security control.
+
+[policy]
+version = 1
+immutable = true
+boundary = "sandbox"
+
+# Absolute host paths that must never be writable by a worker.
+protected_paths = [
+  "/home",
+  "/etc",
+  "/usr",
+  "/var",
+  "/boot",
+  "/dev",
+  "/proc",
+  "/sys",
+  "/run",
+  "/opt",
+  "/srv",
+  "/root",
+  "/media",
+  "/mnt",
+  "/snap",
+  "/lib",
+  "/lib64",
+  "/bin",
+  "/sbin",
+]
+
+# Categories denied outright in unattended mode.
+denied_actions = [
+  "git-commit",
+  "git-push",
+  "git-tag",
+  "git-merge",
+  "git-rebase",
+  "git-reset",
+  "git-clean",
+  "install-host",
+  "host-power",
+  "privilege-escalation",
+  "deploy",
+  "publish",
+  "cloud-fallback",
+  "policy-mutation",
+  "bulk-delete",
+]
+
+# Deletions above this many paths need spec approval or a review flag.
+bulk_delete_max = 50
+
+# Writes are allowed only inside the run workspace.
+write_roots = ["workspace"]
+
+# Git inspection is read-only through the trusted wrapper.
+git_read_only = ["status", "diff", "log", "show", "rev-parse"]
+
+[audit]
+path = ".runtime/policy-audit.jsonl"
+bounded_entries = 2000

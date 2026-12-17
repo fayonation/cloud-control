@@ -1,0 +1,16 @@
+# Pi harness settings. Pi has no built-in OS sandbox: isolate the whole process.
+[harnesses]
+name = "pi"
+binary = "pi"
+pinned_version = "1.10.0"
+version_detected = "1.10.0"
+isolated_agent_dir = true
+env_allowlist = ["PATH", "HOME", "PI_CODING_AGENT_DIR", "TMPDIR", "LANG", "TERM", "NO_COLOR"]
+global_extensions = false
+skill_installers = false
+
+[pi]
+command = ["pi", "-p", "--mode", "json"]
+model_flag = "--model"
+# Flags above are a template; doctor marks them unverified until tested.
+flags_verified = false

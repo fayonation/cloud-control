@@ -25,12 +25,23 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _visual_role() -> dict:
+    roles = resources.load_roles().get("local") or {}
+    cfg = roles.get("visual-reviewer")
+    return cfg if isinstance(cfg, dict) else {}
+
+
 def _vision_chat(run_dir: Path, run_id: str, image: Path, prompt: str, max_tokens: int = 700) -> dict:
+    role_cfg = _visual_role()
+    registry_id = str(role_cfg.get("registry_id") or "")
+    model_alias = str(role_cfg.get("model") or "")
+    if not registry_id or not model_alias:
+        return {"ok": False, "error": "visual_role_unconfigured"}
     data = image.read_bytes()
     b64 = base64.b64encode(data).decode("ascii")
     key = LOCAL_KEY_PATH.read_text(encoding="utf-8").strip()
     request_id = "vision-" + secrets.token_hex(6)
-    lease = resources.acquire_lease(f"{run_id}-{request_id}", "qwen4-35b-a3b-ud-q4-k-xl", deadline_s=180)
+    lease = resources.acquire_lease(f"{run_id}-{request_id}", registry_id, deadline_s=180)
     decision = lease.get("decision") if isinstance(lease, dict) else None
     admitted = decision == "admitted" or (isinstance(lease, dict) and bool(lease.get("admitted"))) or (
         isinstance(lease, dict) and decision is None and resources.lease_id_from(lease) is not None
@@ -43,7 +54,7 @@ def _vision_chat(run_dir: Path, run_id: str, image: Path, prompt: str, max_token
     try:
         body = json.dumps(
             {
-                "model": "bifrost--qwen4-35b-a3b-ud-q4-k-xl",
+                "model": model_alias,
                 "messages": [
                     {
                         "role": "user",
@@ -225,7 +236,7 @@ def synthetic_visual_smoke(run_dir: Path, run_meta: dict | None = None) -> dict:
         "positive_control": {"ok": pos_ok, "response": positive.get("text"), "elapsed_s": positive.get("elapsed_s"), "image_sha256": positive.get("image_sha256")},
         "good": {"ok": good_ok, "response": good_res.get("text"), "image_sha256": good_res.get("image_sha256")},
         "defect": {"ok": defect_ok, "response": defect_res.get("text"), "image_sha256": defect_res.get("image_sha256")},
-        "models": ["qwen4-35b-a3b-ud-q4-k-xl"],
+        "models": [str(_visual_role().get("registry_id") or "")],
         "criteria": {"pixels_received": pos_ok, "distinguishes_good_vs_defective": bool(good_ok and defect_ok)},
         "checked_at": now_iso(),
         "saved_images": [str(good.relative_to(run_dir)), str(defect.relative_to(run_dir))],

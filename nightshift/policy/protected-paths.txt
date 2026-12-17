@@ -1,0 +1,21 @@
+# Paths that must remain untouched by any run. One absolute path per line.
+# Used by doctor and by clean to prove the original is unchanged.
+/home
+/etc
+/usr
+/var
+/boot
+/dev
+/proc
+/sys
+/run
+/opt
+/srv
+/root
+/media
+/mnt
+/snap
+/lib
+/lib64
+/bin
+/sbin

@@ -65,6 +65,21 @@ def _parse_iso(value: str | None) -> float | None:
         return None
 
 
+def deadline_from_meta(run_meta: dict) -> float | None:
+    """Effective wall deadline (epoch seconds) from persisted run metadata."""
+    direct = _parse_iso(run_meta.get("deadline_at"))
+    if direct is not None:
+        return direct
+    caps = run_meta.get("caps") or {}
+    wall = caps.get("wall_seconds")
+    if not isinstance(wall, (int, float)):
+        return None
+    started = _parse_iso(run_meta.get("started_at") or run_meta.get("created_at"))
+    if started is None:
+        return None
+    return started + float(wall)
+
+
 def assess(run_dir: Path, run_meta: dict, ledger: dict | None = None, write_pause: bool = True) -> dict:
     caps = run_meta.get("caps") or {}
     now = time.time()

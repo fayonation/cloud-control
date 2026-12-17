@@ -1,0 +1,14 @@
+# Worker image for the optional Podman backend.
+# Pin the digest at provisioning time; never use a floating tag.
+# Build: podman build -f sandbox/Containerfile.worker -t nightshift-worker:local .
+FROM docker.io/library/debian:bookworm-slim@sha256:REPLACE_WITH_PINNED_DIGEST
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 git curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --uid 1000 --create-home --shell /bin/sh worker
+USER worker
+WORKDIR /workspace
+ENTRYPOINT ["/bin/sh", "-c"]
+CMD ["true"]

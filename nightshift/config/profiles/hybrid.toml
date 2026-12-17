@@ -1,0 +1,14 @@
+# Hybrid profile: Qwen4 routine, DeepSeek for architecture, bugs and repeated failure.
+# Sequential routing only; both models must not be resident at once.
+[profile]
+name = "hybrid"
+models = ["qwen", "deepseek"]
+escalation = "deepseek"
+escalation_after_failures = 2
+skills = ["overnight-execution", "handoff"]
+rtk = false
+
+[budgets]
+worker_memory_gib = 8
+worker_cpus = 4
+run_hours = 8

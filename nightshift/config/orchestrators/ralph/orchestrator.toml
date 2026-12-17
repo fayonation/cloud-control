@@ -1,0 +1,14 @@
+# Ralph TUI orchestrator settings. Alternative backend; never nested inside Hats.
+[orchestrators]
+name = "ralph"
+binary = "ralph-tui"
+pinned_version = "unverified"
+auto_commit = false
+auto_push = false
+headless_json = true
+pi_support = "unverified"
+nested = false
+
+[ralph]
+command = ["ralph-tui", "run"]
+flags_verified = false
