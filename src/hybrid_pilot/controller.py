@@ -13,7 +13,22 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import budget, opencode_runtime, paths, report, resources, snapshot, telemetry, watchdog
+from . import (
+    alerts,
+    breaker,
+    budget,
+    handoff,
+    media_gate,
+    opencode_runtime,
+    paths,
+    preflight,
+    rendering,
+    report,
+    resources,
+    snapshot,
+    telemetry,
+    watchdog,
+)
 from .ledger import (
     LedgerStore,
     add_event,
@@ -37,6 +52,22 @@ from .paths import (
     write_json_private,
     write_text_private,
 )
+
+
+AUTO_RETRY_CLASSES = frozenset({
+    "report_invalid",
+    "report_oversize",
+    "worker_timeout",
+    "worker_failed",
+    "acceptance_failed",
+    "local_unavailable",
+})
+CONTINUOUS_AUTO_RETRY_LIMIT = 4
+CONTINUOUS_MAX_ATTEMPTS = 6
+
+
+def _continuous_loop(meta: dict | None) -> bool:
+    return bool(((meta or {}).get("caps") or {}).get("continuous_loop"))
 
 
 def load_roles() -> dict:
@@ -98,6 +129,10 @@ def create_run(
     task_specs: list[dict] | None = None,
     run_id: str | None = None,
     host_access: bool = False,
+    notify_session: str | None = None,
+    allow_model_handoff: bool | None = None,
+    watchdog_enabled: bool = True,
+    requires_rendering: bool | None = None,
 ) -> tuple[Path, dict]:
     target_path = Path(target).expanduser().resolve()
     if not target_path.is_dir():
@@ -110,6 +145,11 @@ def create_run(
     caps = dict(caps)
     if "hours" not in caps and isinstance(caps.get("wall_seconds"), (int, float)):
         caps["hours"] = round(float(caps["wall_seconds"]) / 3600.0, 3)
+    # Managed model handoff: owner-authorized for long-session/continuous jobs;
+    # explicit flag wins, otherwise default on for continuous_loop profiles.
+    if allow_model_handoff is None:
+        allow_model_handoff = bool(caps.get("continuous_loop"))
+    requires_render = rendering.job_requires_rendering(prompt, requires_rendering)
     rid = run_id or paths.new_run_id()
     run_dir = paths.RUNS_DIR / rid
     ensure_private_dir(run_dir)
@@ -136,6 +176,7 @@ def create_run(
         "updated_at": ts,
         "status": "created",
         "target_path": str(target_path),
+        "media_baseline": media_gate.inventory(target_path),
         "prompt": prompt,
         "orchestrator": orch,
         "caps": caps,
@@ -150,6 +191,15 @@ def create_run(
         "cloud_proc": None,
         "resume_count": 0,
         "segments": 0,
+        # Infrastructure-repair fields (2026-12-20):
+        "notify_session": str(notify_session or "").strip() or None,
+        "allow_model_handoff": bool(allow_model_handoff),
+        "requires_rendering": bool(requires_render),
+        "render_access": bool(requires_render),
+        "zero_progress_alert_s": float(caps.get("zero_progress_alert_s") or 900),
+        "watchdog": {"enabled": bool(watchdog_enabled), "pid": None},
+        "infra_blockers": {},
+        "planning_paused": False,
     }
     ledger = new_ledger(rid)
     if task_specs:
@@ -594,6 +644,9 @@ def _wait_cloud_segment(run_dir: Path, info: dict, inactivity_s: float | None = 
     if inactivity_s is None:
         inactivity_s = caps.get("watchdog_inactivity_s", 900)
     wd = watchdog.Watchdog(float(inactivity_s if inactivity_s is not None else 900))
+    # Engineering only: log churn must not keep one segment alive forever.
+    # Never interrupt an in-flight render on this engineering timer.
+    outcomes = watchdog.Watchdog(wd.inactivity_s) if _continuous_loop(meta) and not meta.get("requires_rendering") else None
     target = Path(str(meta.get("target_path") or "."))
     raw_path = info.get("raw_path")
     if not isinstance(raw_path, Path):
@@ -619,6 +672,14 @@ def _wait_cloud_segment(run_dir: Path, info: dict, inactivity_s: float | None = 
         if now - last_ws >= 5.0 or not ws_digest:
             ws_digest = watchdog.workspace_digest(target)
             last_ws = now
+            if outcomes is not None:
+                ledger = read_json(run_dir / "ledger.json")
+                if isinstance(ledger, dict) and isinstance(ledger.get("tasks"), dict):
+                    tasks = list(ledger["tasks"].values())
+                    outcomes.observe(str(sum(t.get("state") == "completed" for t in tasks)), now)
+                    if outcomes.stalled(now) and not any(t.get("state") == "running" for t in tasks):
+                        _journal(run_dir, "engineering_outcome_stall", idle_s=outcomes.elapsed_idle(now))
+                        stalled = True
         digest = watchdog.progress_digest([str(log_size), ledger_digest, ws_digest])
         wd.observe(digest, now)
         if wd.stalled(now):
@@ -727,10 +788,18 @@ def _supervisor_lock(run_dir: Path):
 
 def _requeue_interrupted(run_dir: Path, event: str = "task_interrupted") -> int:
     count = 0
+    meta = read_json(run_dir / "run.json") or {}
+    reconcile = meta.get("requires_rendering") is not False or meta.get("host_access") is not False
     store = LedgerStore(run_dir)
     with store.locked() as ledger:
         for task in (ledger.get("tasks") or {}).values():
             if task.get("state") == "running":
+                if reconcile:
+                    task["state"] = "blocked"
+                    task["blocker"] = "reconcile_interrupted_submission"
+                    task["updated_at"] = now_iso()
+                    add_event(ledger, "submission_uncertain", task_id=task["id"], requeued=False)
+                    continue
                 task["state"] = "queued"
                 task["blocker"] = "interrupted"
                 task["updated_at"] = now_iso()
@@ -757,8 +826,35 @@ def _has_continuable_work(ledger: dict) -> bool:
     return False
 
 
+def _loop_mode_note() -> str:
+    return (
+        "Long-session loop mode is active: keep working until the deadline/budget cap or explicit stop. "
+        "Do not stop just because the current task list is complete or partly blocked. "
+        "When no queued, failed-retryable or review work remains, immediately add 1-4 new bounded tasks "
+        "that advance the next script->video->review->optimize->new-script cycle from the owner goal, then "
+        "delegate/check/close them. Prefer qwen4-worker tasks with deterministic acceptance commands; use "
+        "deepseek-reviewer tasks sparingly because local model switching is slow. For split_review_required, "
+        "check pending reports and continue independent work first. Then scope each new review to one "
+        "specific finding and a small evidence packet. Never waive the blocked review or replay it. Routine worker failures "
+        "(report_invalid, report_oversize, worker_timeout, "
+        "worker_failed, acceptance_failed, local_unavailable) are auto-retryable: call delegate again on failed "
+        "tasks while allowed; if delegate returns admission_queued, leave the task queued and retry it after "
+        "another queued task or next turn; when a task is blocked/auto_retry_exhausted, move on to new work. "
+        "If delegate returns infra_blocked or add_task returns planning_paused, deterministic infrastructure "
+        "recovery is in progress: do NOT retry, do NOT add replacement tasks and do NOT plan around the blocked "
+        "dependency; call status once and wait for the next segment. Never ask the "
+        "owner for routine failures; only report a real approval/budget cap or genuinely dangerous/forbidden action."
+    )
+
+
 def _continuation_prompt(run_dir: Path, meta: dict) -> str:
-    ledger = LedgerStore(run_dir).read()
+    with LedgerStore(run_dir).locked() as ledger:
+        for task in ledger['tasks'].values():
+            if task['state'] == 'completed' or task.get('last_check_pass'):
+                try:
+                    media_gate.verify(run_dir, meta, ledger, task, True)
+                except media_gate.Hold as exc:
+                    media_gate.hold(task, str(exc))
     checkpoint = sanitized_checkpoint(ledger)
     deadline = budget.deadline_from_meta(meta)
     remaining = None
@@ -766,11 +862,19 @@ def _continuation_prompt(run_dir: Path, meta: dict) -> str:
         remaining = max(0, int(deadline - time.time()))
     parts = [
         "Continue this Hybrid Agent Lab long-session run from the local checkpoint below.",
-        "Call status first. Delegate queued tasks and check/close review tasks. Use dependencies for staged work.",
+        "Call status first. Delegate queued tasks (including retryable failed tasks) and check/close review tasks. Use dependencies for staged work.",
         "Do not replay completed tasks. Never ask for raw files, logs, absolute paths, secrets or media.",
     ]
     if remaining is not None:
         parts.append(f"Remaining wall seconds: {remaining}.")
+    if breaker.planning_paused(meta):
+        parts.append(
+            "Planning is paused: deterministic infrastructure recovery is in progress for "
+            + ",".join(fp for fp, _ in breaker.list_open(meta)[:3])
+            + ". Do not add tasks and do not retry blocked work; call status and wait."
+        )
+    if _continuous_loop(meta):
+        parts.append(_loop_mode_note())
     parts.append("Checkpoint JSON: " + json.dumps(checkpoint, separators=(",", ":")))
     return " ".join(parts)
 
@@ -808,171 +912,588 @@ def _finalize_supervisor(
     return {"status": meta.get("status"), "summary": summary, "blocker": blocker}
 
 
+def _productive_metrics(run_dir: Path, meta: dict, ledger: dict) -> dict:
+    """Productive-work counters only. Ledger churn (task creation, failure
+    records, state flapping) is NOT progress."""
+    tasks = list((ledger.get("tasks") or {}).values())
+    return {
+        "completed": sum(1 for t in tasks if t.get("state") == "completed"),
+        "validated_reports": sum(1 for t in tasks if t.get("report_ref")),
+        "evidence_refs": sum(len(t.get("evidence_refs") or []) for t in tasks),
+        "local_gpu_seconds": round(float(meta.get("local_gpu_seconds_used") or 0.0), 2),
+        "renders": int(meta.get("renders_used") or 0),
+    }
+
+
+def _productive_delta(before: dict, after: dict) -> bool:
+    # Only close_task requires a validated report and passing acceptance.
+    # Render reservations, failed checks and compute time are telemetry.
+    return after["completed"] > before["completed"]
+
+
+def _pid_alive_and_owned(pid: int, run_id: str) -> bool:
+    try:
+        cmd = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return False
+    return "watchdog" in cmd and str(run_id) in cmd and "hybrid" in cmd.lower()
+
+
+def _start_watchdog(run_dir: Path) -> bool:
+    """Start the independent watchdog as a separate pilot-owned process."""
+    meta = read_json(run_dir / "run.json") or {}
+    wd = meta.get("watchdog") or {}
+    if not wd.get("enabled", True):
+        return False
+    pid = wd.get("pid")
+    run_id = str(meta.get("run_id") or "")
+    if isinstance(pid, int) and _pid_alive_and_owned(pid, run_id):
+        return True
+    log_dir = ensure_private_dir(run_dir / "logs")
+    try:
+        fd = os.open(log_dir / "watchdog.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    except OSError:
+        return False
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(PILOT_ROOT / "bin" / "hybrid"), "watchdog", "--run-id", run_id],
+            stdout=fd,
+            stderr=fd,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=str(PILOT_ROOT),
+        )
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def mutate(m):
+        w = m.setdefault("watchdog", {})
+        w["pid"] = proc.pid
+        w["started_at"] = now_iso()
+
+    try:
+        update_run(run_dir, mutate)
+    except Exception:
+        pass
+    try:
+        write_text_private(run_dir / "control" / "watchdog_pid", str(proc.pid) + "\n", 0o600)
+    except OSError:
+        pass
+    _journal(run_dir, "watchdog_started", pid=proc.pid)
+    return True
+
+
+def _stop_watchdog(run_dir: Path) -> None:
+    """Stop only the pilot-owned watchdog process (verified by cmdline)."""
+    meta = read_json(run_dir / "run.json") or {}
+    wd = meta.get("watchdog") or {}
+    pid = wd.get("pid")
+    run_id = str(meta.get("run_id") or "")
+    if isinstance(pid, int) and _pid_alive_and_owned(pid, run_id):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if not _pid_alive_and_owned(pid, run_id):
+                break
+            time.sleep(0.2)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def mutate(m):
+        w = m.setdefault("watchdog", {})
+        w["pid"] = None
+        w["stopped_at"] = now_iso()
+
+    try:
+        update_run(run_dir, mutate)
+    except Exception:
+        pass
+    try:
+        (run_dir / "control" / "watchdog_pid").unlink()
+    except OSError:
+        pass
+    _journal(run_dir, "watchdog_stopped")
+
+
+def _restore_handoff_after_run(run_dir: Path, meta: dict) -> dict | None:
+    """Best-effort restoration of the owner's original resident model."""
+    try:
+        rec = handoff.read_record()
+        if not isinstance(rec, dict):
+            return None
+        if str(rec.get("run_id") or "") != str(meta.get("run_id") or ""):
+            return None
+        res = handoff.restore(record=rec, run_meta=meta)
+        if res.get("error") == "admission_busy":
+            # Cleanup only. No supervisor restart, task dispatch or new budget.
+            _journal(run_dir, "restore_waiting_for_idle")
+            if handoff.drain_wait(timeout_s=60):
+                res = handoff.restore(record=rec, run_meta=meta)
+        if not res.get("ok"):
+            alerts.send_alert(run_dir,meta,"restore_pending",
+                              f"Original resident restoration pending: {res.get('error')}. No forced stop.",
+                              severity="critical")
+        _journal(run_dir, "handoff_restore", **{k: v for k, v in res.items() if k != "ok"})
+        return res
+    except Exception as exc:
+        _journal(run_dir, "handoff_restore_error", error=type(exc).__name__)
+        return None
+
+
+def _requeue_after_recovery(run_dir: Path, fps: list[str]) -> int:
+    count = 0
+    store = LedgerStore(run_dir)
+    with store.locked() as ledger:
+        for task in (ledger.get("tasks") or {}).values():
+            if task.get("state") not in ("blocked", "failed"):
+                continue
+            blk = str(task.get("blocker") or "")
+            last = str(task.get("last_failure_class") or "")
+            classes = {fp.split(":", 1)[0] for fp in fps}
+            matched = (any(fp in blk for fp in fps)
+                       or any(cls == blk or blk.startswith(cls + ":") or blk.endswith(":" + cls)
+                               or last == cls for cls in classes))
+            if matched:
+                task["state"] = "queued"
+                task["blocker"] = None
+                task["decision_required"] = None
+                task["attempts"] = 0
+                task["failure_counts"] = {}
+                task["last_failure_class"] = None
+                task["updated_at"] = now_iso()
+                add_event(ledger, "task_requeued_after_recovery", task_id=task.get("id"))
+                count += 1
+    return count
+
+
+def _run_recovery_cycle(run_dir: Path) -> dict:
+    """Deterministic local recovery for open infra blockers. Zero cloud attempts.
+
+    Runs between supervisor segments: each open blocker with a due recovery
+    cycle gets one bounded deterministic action (managed handoff, pilot-owned
+    admission resume, managed engine start, gateway re-probe). Success closes
+    the blocker and requeues affected tasks; exhaustion escalates to the owner.
+    """
+    meta = read_json(run_dir / "run.json") or {}
+    # One-time repair migration: the old controller recorded no recovery action
+    # for resource start failures. Reopen only that exact exhausted cause so
+    # the now-implemented bounded recovery can run; all other gates unchanged.
+    repaired = []
+    for fp, blk in breaker.ensure_registry(meta).items():
+        fixed_detail = (fp.startswith("local_unavailable:resource:")
+                        and blk.get("detail") in ("resident_occupied", "start_unverified", "probe_failed",
+                                                  "render_engine_busy", "render_release_refused",
+                                                  "render_release_unverified"))
+        old_gap = blk.get("last_recovery_error") == "no_recovery_action"
+        flapping_fixed = str(blk.get("terminal_reason") or "").startswith("flapping:")
+        if (isinstance(blk, dict) and blk.get("state") in ("open", "exhausted")
+                and fixed_detail and (old_gap or flapping_fixed)):
+            blk["state"] = "open"
+            blk["recovery_cycles"] = 0
+            blk.pop("terminal_reason", None)
+            blk["last_recovery_ts"] = None
+            blk.pop("last_recovery_error", None)
+            repaired.append(fp)
+    if repaired:
+        _journal(run_dir, "recovery_migration", repaired=repaired)
+        update_run(run_dir, lambda m: m.__setitem__("infra_blockers", meta.get("infra_blockers")))
+    open_blockers = breaker.list_open(meta)
+    if not open_blockers:
+        return {"ran": 0}
+    ran = 0
+    recovered: list[str] = []
+    for fp, blocker in open_blockers:
+        if not breaker.recovery_due(meta, fp):
+            continue
+        cycles = int(blocker.get("recovery_cycles") or 0)
+        wait = breaker.backoff_s(cycles)
+        last_ts = budget._parse_iso(blocker.get("last_recovery_ts"))
+        if wait > 0 and last_ts is not None and (time.time() - last_ts) < wait:
+            continue
+        role = blocker.get("role")
+        detail = str(blocker.get("detail") or "")
+        parts = fp.split(":")
+        stage = parts[1] if len(parts) > 1 else ""
+        breaker.mark_recovering(meta, fp)
+        ok, error = False, None
+        try:
+            if stage == "resource" and role and (detail in ("resident_occupied", "start_unverified", "probe_failed", "render_engine_busy", "render_release_refused", "render_release_unverified") or "resident_occupied" in detail):
+                res = handoff.prepare(run_dir, meta, role)
+                ok, error = bool(res.get("ok")), res.get("error")
+            elif stage == "resource" and detail == "admission_paused":
+                res = handoff.resume_if_pilot_owned(meta.get("run_id"))
+                ok, error = bool(res.get("ok")), res.get("error")
+            elif stage == "render":
+                res = rendering.probe(start_if_down=True)
+                ok, error = bool(res.get("ok")), res.get("remedy")
+            elif stage == "gateway":
+                cap = resources.local_model_capacity()
+                ok = isinstance(cap, dict) and bool((cap.get("gateway") or {}).get("reachable"))
+                error = None if ok else "gateway_unreachable"
+            else:
+                error = "no_recovery_action"
+        except Exception as exc:
+            error = type(exc).__name__
+        blk = breaker.mark_recovery_attempt(meta, fp, ok, error)
+        ran += 1
+        _journal(run_dir, "recovery_attempt", fingerprint=fp, ok=ok, error=error, cycles=int(blk.get("recovery_cycles") or 0))
+        if ok:
+            recovered.append(fp)
+            alerts.send_alert(
+                run_dir, meta, "blocker_recovered",
+                f"Infrastructure recovery succeeded for {fp}. Affected tasks are requeued; planning resumes.",
+                fingerprint=fp, severity="info", force=True,
+            )
+        elif blk.get("state") == "exhausted":
+            alerts.send_alert(
+                run_dir, meta, "infra_unrecoverable",
+                f"Infrastructure blocker unrecoverable after bounded recovery: {fp} ({error}). Run paused; owner decision required.",
+                fingerprint=fp, severity="critical",
+            )
+            budget.make_markers(run_dir, "PAUSE")
+
+    def mutate(m):
+        m["infra_blockers"] = meta.get("infra_blockers")
+        breaker.refresh_planning_pause(m)
+
+    try:
+        update_run(run_dir, mutate)
+    except Exception:
+        pass
+    requeued = _requeue_after_recovery(run_dir, recovered) if recovered else 0
+    _journal(run_dir, "recovery_cycle", ran=ran, recovered=recovered, requeued=requeued)
+    return {"ran": ran, "recovered": recovered, "requeued": requeued}
+
+
+def _record_infra_failure(
+    run_dir: Path,
+    meta: dict,
+    fingerprint: str,
+    role: str | None,
+    detail: str | None,
+    task_id: str | None = None,
+    remedy: str | None = None,
+) -> dict:
+    """Record one infra failure occurrence in the global breaker registry.
+
+    Opens a blocker at the dedup threshold, escalates to exhausted on
+    flapping, pauses planning, and alerts the owner immediately when the
+    blocker becomes unrecoverable.
+    """
+    captured: dict = {}
+
+    def mutate(m):
+        blk = breaker.record_occurrence(m, fingerprint, role=role, detail=detail, task_id=task_id, remedy=remedy)
+        breaker.refresh_planning_pause(m)
+        captured["blocker"] = blk
+
+    try:
+        update_run(run_dir, mutate)
+    except Exception:
+        return {}
+    blk = captured.get("blocker") or {}
+    state = blk.get("state")
+    if state == "exhausted":
+        alerts.send_alert(
+            run_dir, meta, "infra_unrecoverable",
+            f"Infrastructure blocker unrecoverable (repeated after recovery): {fingerprint} ({detail}). Run paused; owner decision required.",
+            fingerprint=fingerprint, severity="critical",
+        )
+        budget.make_markers(run_dir, "PAUSE")
+    elif state == "open":
+        alerts.send_alert(
+            run_dir, meta, "infra_blocker_open",
+            f"Infrastructure blocker open after {blk.get('count')} occurrences: {fingerprint} ({detail}). Remedy: {remedy or 'bounded supervisor recovery will retry'}. Planning paused meanwhile.",
+            fingerprint=fingerprint, severity="warning",
+        )
+    _journal(run_dir, "infra_failure", fingerprint=fingerprint, state=state, detail=detail, task_id=task_id)
+    return blk
+
+
 def supervise_run(
     run_dir: Path,
     prompt: str,
     orchestrator: str | None = None,
     first_info: dict | None = None,
     segment_runner=None,
+    preflight_report: dict | None = None,
 ) -> dict:
     """Long-session supervisor: run bounded cloud segments until terminal or stalled."""
     run_dir = Path(run_dir)
     with _supervisor_lock(run_dir):
         meta = read_json(run_dir / "run.json") or {}
         caps = meta.get("caps") or {}
+        continuous_loop = bool(caps.get("continuous_loop"))
         max_segments = int(caps.get("max_cloud_segments") or 64)
         inactivity_s = float(caps.get("watchdog_inactivity_s", 900))
         disk_cap = caps.get("run_disk_mb", 512)
+        zero_guard_s = float(meta.get("zero_progress_alert_s") or caps.get("zero_progress_alert_s") or 900)
         segments = 0
         no_progress = 0
         last_result = None
         pending_first = first_info
         final_override = None
+        supervision_start = time.time()
+        preflight_done = False
+        watchdog_started = False
         journal_fields = {"hours": meta.get("hours"), "deadline_at": meta.get("deadline_at"), "max_segments": max_segments}
         _journal(run_dir, "supervisor_start", **journal_fields)
-        while segments < max_segments:
-            if budget.has_marker(run_dir, "STOP"):
-                if pending_first:
-                    _kill_and_reap(int(pending_first["pid"]))
-                    pending_first = None
-                final_override = ("stopped", None, None)
-                break
-            gate = _gate(run_dir)
-            if gate:
-                if pending_first:
-                    _kill_and_reap(int(pending_first["pid"]))
-                    pending_first = None
-                warning = None
-                blocker = gate.get("error")
-                if gate.get("error") == "budget_limit":
-                    warning = "budget_limit:" + ",".join(gate.get("limit_reasons") or [])
-                    blocker = "budget_limit"
-                final_override = ("needs_approval", warning, blocker)
-                break
-            meta = read_json(run_dir / "run.json") or {}
-            deadline = budget.deadline_from_meta(meta)
-            if deadline is not None and time.time() >= deadline:
-                if pending_first:
-                    _kill_and_reap(int(pending_first["pid"]))
-                    pending_first = None
-                final_override = ("timed_out", "deadline_reached", "deadline_reached")
-                break
-            disk = snapshot.check_disk_cap(run_dir, disk_cap)
-            if not disk["ok"]:
-                if pending_first:
-                    _kill_and_reap(int(pending_first["pid"]))
-                    pending_first = None
+        result = None
+        try:
+            while segments < max_segments:
+                if budget.has_marker(run_dir, "STOP"):
+                    if pending_first:
+                        _kill_and_reap(int(pending_first["pid"]))
+                        pending_first = None
+                    final_override = ("stopped", None, None)
+                    break
+                gate = _gate(run_dir)
+                if gate:
+                    if pending_first:
+                        _kill_and_reap(int(pending_first["pid"]))
+                        pending_first = None
+                    warning = None
+                    blocker = gate.get("error")
+                    if gate.get("error") == "budget_limit":
+                        warning = "budget_limit:" + ",".join(gate.get("limit_reasons") or [])
+                        blocker = "budget_limit"
+                        alerts.send_alert(
+                            run_dir, read_json(run_dir / "run.json") or {}, "budget_limit",
+                            f"Run stopped at a budget limit: {warning}. Cloud caps are hard bounds; owner decision required to continue.",
+                            fingerprint="budget:" + blocker, severity="critical",
+                        )
+                    final_override = ("needs_approval", warning, blocker)
+                    break
+                meta = read_json(run_dir / "run.json") or {}
+                if (meta.get("infra_blockers") or {}) and not budget.has_marker(run_dir, "PAUSE"):
+                    _run_recovery_cycle(run_dir)
+                    meta = read_json(run_dir / "run.json") or {}
+                deadline = budget.deadline_from_meta(meta)
+                if deadline is not None and time.time() >= deadline:
+                    if pending_first:
+                        _kill_and_reap(int(pending_first["pid"]))
+                        pending_first = None
+                    final_override = ("timed_out", "deadline_reached", "deadline_reached")
+                    break
+                if not preflight_done:
+                    preflight_done = True
+                    pf = preflight_report if isinstance(preflight_report, dict) else preflight.run_preflight(run_dir=run_dir, run_meta=meta, recover=True, supervised_start=True)
+                    preflight_report = pf
+                    if pf.get("state") == preflight.BLOCKED:
+                        if pending_first:
+                            _kill_and_reap(int(pending_first["pid"]))
+                            pending_first = None
+                        blocked_list = ",".join(pf.get("blocked") or [])
+                        alerts.send_alert(
+                            run_dir, meta, "preflight_blocked",
+                            f"Run blocked before any cloud spend. Blocked capabilities: {blocked_list}. Remedies are in preflight.json.",
+                            fingerprint="preflight:" + blocked_list, severity="critical",
+                        )
+                        _journal(run_dir, "preflight_blocked", blocked=pf.get("blocked"))
+                        final_override = ("needs_approval", "preflight_blocked", "preflight:" + blocked_list)
+                        break
+                    _journal(run_dir, "preflight", state=pf.get("state"), recoverable=pf.get("recoverable"))
+                    if pf.get("state") == preflight.RECOVERABLE:
+                        alerts.send_alert(
+                            run_dir, meta, "preflight_recoverable",
+                            "Preflight found recoverable prerequisites: " + ",".join(pf.get("recoverable") or []) + ". Bounded recovery/retries are active; zero cloud attempts consumed so far.",
+                            fingerprint="preflight:" + ",".join(pf.get("recoverable") or []), severity="warning",
+                        )
+                disk = snapshot.check_disk_cap(run_dir, disk_cap)
+                if not disk["ok"]:
+                    if pending_first:
+                        _kill_and_reap(int(pending_first["pid"]))
+                        pending_first = None
+                    budget.make_markers(run_dir, "PAUSE")
+                    final_override = ("needs_approval", "disk_limit", "disk_limit")
+                    _journal(run_dir, "disk_limit", used_mb=disk["used_mb"], cap_mb=disk["cap_mb"])
+                    break
+                if segments == 0 and not watchdog_started:
+                    watchdog_started = _start_watchdog(run_dir)
+                    if meta.get("requires_rendering") and not watchdog_started:
+                        alerts.send_alert(run_dir,meta,"monitor_unavailable",
+                                          "Video job held before dispatch: watchdog failed to start.")
+                        final_override=("needs_approval","monitor_unavailable","monitor_unavailable")
+                        break
+                    if meta.get("requires_rendering"):
+                        notice = alerts.send_alert(run_dir, meta, "monitor_ready",
+                            "Preflight passed. Watchdog started; no footage approved.", severity="info", force=True)
+                        if not notice.get("channels", {}).get("origin_chat", {}).get("ok"):
+                            final_override = ("needs_approval", "chat_unavailable", "chat_unavailable")
+                            break
+                requeued = _requeue_interrupted(run_dir)
+                if requeued:
+                    _journal(run_dir, "tasks_requeued", count=requeued)
+                try:
+                    ledger = LedgerStore(run_dir).read()
+                except Exception:
+                    final_override = ("needs_approval", "ledger_unreadable", "ledger_unreadable")
+                    break
+                tasks = list((ledger.get("tasks") or {}).values())
+                if any(t.get("blocker") == "reconcile_interrupted_submission" for t in tasks):
+                    final_override = ("needs_approval", "submission_uncertain", "submission_uncertain")
+                    break
+                if tasks and all(t.get("state") == "completed" for t in tasks) and not continuous_loop:
+                    final_override = ("completed", None, None)
+                    break
+                if not _has_continuable_work(ledger):
+                    max_tasks = int(caps.get("max_tasks") or 8)
+                    if continuous_loop:
+                        if len(tasks) >= max_tasks:
+                            final_override = ("completed" if all(t.get("state") == "completed" for t in tasks)
+                                              else "blocked", None, "max_tasks_reached")
+                            break
+                        # Keep looping: launch a fresh planning segment so the
+                        # orchestrator can add the next script/video/optimization batch.
+                    else:
+                        states = [t.get("state") for t in tasks]
+                        if any(s == "needs_approval" for s in states):
+                            st = "needs_approval"
+                        elif any(s == "blocked" for s in states):
+                            st = "blocked"
+                        elif any(s == "completed" for s in states):
+                            st = "partial"
+                        elif any(s == "review" for s in states):
+                            st = "needs_approval"
+                        else:
+                            st = "failed"
+                        final_override = (st, None, None)
+                        break
+                productive_before = _productive_metrics(run_dir, meta, ledger)
+                if segments == 0:
+                    prompt_use = prompt + (("\n\n" + _loop_mode_note()) if continuous_loop else "")
+                else:
+                    prompt_use = _continuation_prompt(run_dir, meta)
+                write_heartbeat(run_dir, segment=segments + 1, phase="launching")
+                _journal(run_dir, "segment_start", segment=segments + 1)
+                try:
+                    if segments == 0 and pending_first is not None:
+                        info = pending_first
+                        pending_first = None
+                    elif segment_runner is not None:
+                        info = None
+                    else:
+                        info = launch_cloud(run_dir, prompt_use, orchestrator=orchestrator if segments == 0 else None)
+                    if segment_runner is not None:
+                        res = segment_runner(prompt_use)
+                    else:
+                        waitr = _wait_cloud_segment(run_dir, info, inactivity_s=inactivity_s)
+                        res = finish_cloud(run_dir, waitr, waitr.get("exit_code"))
+                except Exception as exc:
+                    res = {"status": "failed", "summary": {}, "wait": {}, "error": type(exc).__name__}
+                    _journal(run_dir, "segment_error", segment=segments + 1, error=type(exc).__name__)
+                segments += 1
+                last_result = res
+
+                def mutate_seg(m, n=segments):
+                    m["segments"] = max(int(m.get("segments") or 0), n)
+
+                try:
+                    update_run(run_dir, mutate_seg)
+                except Exception:
+                    pass
+                waitr = res.get("wait") or {}
+                _journal(
+                    run_dir,
+                    "segment_end",
+                    segment=segments,
+                    status=res.get("status"),
+                    stalled=bool(waitr.get("stalled")),
+                    stopped=bool(waitr.get("stopped_by_marker")),
+                    timed_out=bool(waitr.get("timed_out")),
+                )
+                write_heartbeat(run_dir, segment=segments, phase="segment_end")
+                try:
+                    ledger_after = LedgerStore(run_dir).read()
+                except Exception:
+                    ledger_after = {"tasks": {}}
+                meta_after = read_json(run_dir / "run.json") or {}
+                states = [t.get("state") for t in (ledger_after.get("tasks") or {}).values()]
+                if states and all(s == "completed" for s in states) and not continuous_loop:
+                    final_override = ("completed", None, None)
+                    break
+                if res.get("status") == "stopped" or budget.has_marker(run_dir, "STOP"):
+                    final_override = ("stopped", None, None)
+                    break
+                if waitr.get("timed_out") or (deadline is not None and time.time() >= deadline):
+                    final_override = ("timed_out", "deadline_reached", "deadline_reached")
+                    break
+                # Productive-progress supervision: only productive metrics count
+                # as progress. Ledger churn (task creation, failure records) does
+                # not reset the no-progress counter.
+                productive_after = _productive_metrics(run_dir, meta_after, ledger_after)
+                productive = _productive_delta(productive_before, productive_after)
+                _journal(
+                    run_dir,
+                    "segment_progress",
+                    segment=segments,
+                    productive=productive,
+                    delta={k: productive_after[k] - productive_before[k] for k in productive_before},
+                    totals=productive_after,
+                )
+                if not productive:
+                    no_progress += 1
+                else:
+                    no_progress = 0
+                if no_progress >= 2:
+                    final_override = ("needs_approval", "no_progress", "no_progress")
+                    _journal(run_dir, "no_progress", segments=no_progress)
+                    break
+                # Spending resources cannot satisfy the zero-work guard.
+                # Alert the owner and pause instead of continuing to plan.
+                if zero_guard_s > 0 and segments >= 1:
+                    started_epoch = budget._parse_iso(meta_after.get("started_at")) or supervision_start
+                    active_for = time.time() - float(started_epoch)
+                    if (
+                        active_for >= zero_guard_s
+                        and productive_after["completed"] == 0
+                    ):
+                        alerts.send_alert(
+                            run_dir, meta_after, "zero_productive_work",
+                            f"Run has been active {int(active_for)}s with zero completed tasks. Owner review required.",
+                            fingerprint=f"zero_productive:{meta_after.get('run_id')}", severity="critical",
+                        )
+                        budget.make_markers(run_dir, "PAUSE")
+                        final_override = ("needs_approval", "zero_productive_work", "zero_productive_work")
+                        _journal(run_dir, "zero_productive_guard", active_for_s=int(active_for), totals=productive_after)
+                        break
+                if not _has_continuable_work(ledger_after):
+                    continue
+            else:
+                final_override = ("needs_approval", "max_segments", "max_segments")
+            if final_override:
+                st, warn, blocker = final_override
+            else:
+                st = (last_result or {}).get("status") or "failed"
+                warn = blocker = None
+            if blocker in ("no_progress", "disk_limit", "max_segments", "budget_limit", "zero_productive_work",
+                           "ledger_unreadable", "submission_uncertain") or str(blocker or "").startswith("preflight:"):
                 budget.make_markers(run_dir, "PAUSE")
-                final_override = ("needs_approval", "disk_limit", "disk_limit")
-                _journal(run_dir, "disk_limit", used_mb=disk["used_mb"], cap_mb=disk["cap_mb"])
-                break
-            requeued = _requeue_interrupted(run_dir)
-            if requeued:
-                _journal(run_dir, "tasks_requeued", count=requeued)
+            result = _finalize_supervisor(run_dir, status=st, warning=warn, blocker=blocker)
+            _journal(run_dir, "supervisor_end", status=result.get("status"), segments=segments, blocker=blocker)
+        finally:
+            if watchdog_started:
+                _stop_watchdog(run_dir)
             try:
-                ledger = LedgerStore(run_dir).read()
+                _restore_handoff_after_run(run_dir, read_json(run_dir / "run.json") or {})
             except Exception:
-                ledger = {"tasks": {}}
-            tasks = list((ledger.get("tasks") or {}).values())
-            if tasks and all(t.get("state") == "completed" for t in tasks):
-                final_override = ("completed", None, None)
-                break
-            if not _has_continuable_work(ledger):
-                states = [t.get("state") for t in tasks]
-                if any(s == "needs_approval" for s in states):
-                    st = "needs_approval"
-                elif any(s == "blocked" for s in states):
-                    st = "blocked"
-                elif any(s == "completed" for s in states):
-                    st = "partial"
-                elif any(s == "review" for s in states):
-                    st = "needs_approval"
-                else:
-                    st = "failed"
-                final_override = (st, None, None)
-                break
-            sig_before = _ledger_signature(ledger)
-            if segments == 0:
-                prompt_use = prompt
-            else:
-                prompt_use = _continuation_prompt(run_dir, meta)
-            write_heartbeat(run_dir, segment=segments + 1, phase="launching")
-            _journal(run_dir, "segment_start", segment=segments + 1)
-            try:
-                if segments == 0 and pending_first is not None:
-                    info = pending_first
-                    pending_first = None
-                elif segment_runner is not None:
-                    info = None
-                else:
-                    info = launch_cloud(run_dir, prompt_use, orchestrator=orchestrator if segments == 0 else None)
-                if segment_runner is not None:
-                    res = segment_runner(prompt_use)
-                else:
-                    waitr = _wait_cloud_segment(run_dir, info, inactivity_s=inactivity_s)
-                    res = finish_cloud(run_dir, waitr, waitr.get("exit_code"))
-            except Exception as exc:
-                res = {"status": "failed", "summary": {}, "wait": {}, "error": type(exc).__name__}
-                _journal(run_dir, "segment_error", segment=segments + 1, error=type(exc).__name__)
-            segments += 1
-            last_result = res
-
-            def mutate_seg(m, n=segments):
-                m["segments"] = max(int(m.get("segments") or 0), n)
-
-            try:
-                update_run(run_dir, mutate_seg)
-            except Exception:
-                pass
-            waitr = res.get("wait") or {}
-            _journal(
-                run_dir,
-                "segment_end",
-                segment=segments,
-                status=res.get("status"),
-                stalled=bool(waitr.get("stalled")),
-                stopped=bool(waitr.get("stopped_by_marker")),
-                timed_out=bool(waitr.get("timed_out")),
-            )
-            write_heartbeat(run_dir, segment=segments, phase="segment_end")
-            try:
-                ledger_after = LedgerStore(run_dir).read()
-            except Exception:
-                ledger_after = {"tasks": {}}
-            sig_after = _ledger_signature(ledger_after)
-            states = [t.get("state") for t in (ledger_after.get("tasks") or {}).values()]
-            if states and all(s == "completed" for s in states):
-                final_override = ("completed", None, None)
-                break
-            if res.get("status") == "stopped" or budget.has_marker(run_dir, "STOP"):
-                final_override = ("stopped", None, None)
-                break
-            if waitr.get("timed_out") or (deadline is not None and time.time() >= deadline):
-                final_override = ("timed_out", "deadline_reached", "deadline_reached")
-                break
-            if waitr.get("stalled"):
-                no_progress += 1
-            elif sig_after == sig_before:
-                no_progress += 1
-            else:
-                no_progress = 0
-            if no_progress >= 2:
-                final_override = ("needs_approval", "no_progress", "no_progress")
-                _journal(run_dir, "no_progress", segments=no_progress)
-                break
-            if not _has_continuable_work(ledger_after):
-                continue
-        else:
-            final_override = ("needs_approval", "max_segments", "max_segments")
-        if final_override:
-            st, warn, blocker = final_override
-        else:
-            st = (last_result or {}).get("status") or "failed"
-            warn = blocker = None
-        if blocker in ("no_progress", "disk_limit", "max_segments", "budget_limit"):
-            budget.make_markers(run_dir, "PAUSE")
-        result = _finalize_supervisor(run_dir, status=st, warning=warn, blocker=blocker)
-        _journal(run_dir, "supervisor_end", status=result.get("status"), segments=segments, blocker=blocker)
+                alerts.send_alert(run_dir, meta, "restore_error", "Could not verify resident restoration.")
+        final_meta = read_json(run_dir / "run.json") or {}
+        if final_meta.get("requires_rendering") and final_meta.get("notify_session"):
+            alerts.send_alert(run_dir, final_meta, "supervisor_finished",
+                f"Status: {st}. Blocker: {blocker or 'none'}. Render count: {final_meta.get('renders_used',0)}. "
+                "Check production receipts before accepting footage.", severity="info")
         return result
 
 
@@ -1011,13 +1532,38 @@ def _gate(run_dir: Path, check_budget: bool = True) -> dict | None:
     return None
 
 
-def _record_failure(ledger: dict, task: dict, failure_class: str, stage: str) -> str:
+def _record_failure(
+    ledger: dict,
+    task: dict,
+    failure_class: str,
+    stage: str,
+    continuous_loop: bool = False,
+) -> str:
     counts = task.setdefault("failure_counts", {})
     counts[failure_class] = int(counts.get(failure_class) or 0) + 1
     task["retry_count"] = int(task.get("retry_count") or 0) + 1
     task["last_failure_class"] = failure_class
     task["blocker"] = failure_class
-    if counts[failure_class] >= 2:
+    auto_recoverable = continuous_loop and failure_class in AUTO_RETRY_CLASSES
+    if (auto_recoverable and task.get("role", "").endswith("-reviewer")
+            and failure_class in {"worker_timeout", "worker_failed", "report_invalid", "report_oversize"}):
+        # A fresh task must narrow the evidence; don't replay the same review.
+        task["state"] = "blocked"
+        task["blocker"] = f"split_review_required:{failure_class}"
+        task["decision_required"] = None
+        auto_recoverable = False
+    elif auto_recoverable:
+        if (
+            counts[failure_class] >= CONTINUOUS_AUTO_RETRY_LIMIT
+            or int(task.get("attempts") or 0) >= CONTINUOUS_MAX_ATTEMPTS
+        ):
+            task["state"] = "blocked"
+            task["blocker"] = f"auto_retry_exhausted:{failure_class}"
+            task["decision_required"] = None
+        else:
+            task["state"] = "failed"
+            task["decision_required"] = None
+    elif counts[failure_class] >= 2:
         task["state"] = "needs_approval"
         task["decision_required"] = f"worker retry limit reached for {failure_class}; owner decision required"
     else:
@@ -1031,6 +1577,7 @@ def _record_failure(ledger: dict, task: dict, failure_class: str, stage: str) ->
         stage=stage,
         retry_count_same_class=counts[failure_class],
         state=task["state"],
+        auto_retry=auto_recoverable,
     )
     return task["state"]
 
@@ -1044,6 +1591,15 @@ def _worker_prompt(run_id: str, task: dict, host_access: bool = False) -> str:
         if host_access
         else ""
     )
+    retry_note = ""
+    prev_errors = task.get("last_report_errors") or []
+    if prev_errors:
+        retry_note = (
+            " A previous report for this task was rejected by validation with codes: "
+            + ", ".join(str(x) for x in prev_errors[:4])
+            + ". The workspace may already contain your finished work: do not redo it; "
+            "verify what exists and return ONLY the corrected JSON report."
+        )
     return (
         f"Hybrid Agent Lab task {task['id']} (run {run_id}).\n\n"
         f"For your final JSON report, task_id MUST be exactly {json.dumps(task['id'])} — nothing else.\n\n"
@@ -1051,7 +1607,11 @@ def _worker_prompt(run_id: str, task: dict, host_access: bool = False) -> str:
         f"Acceptance criteria: {task['acceptance']}\n\n"
         "Work only in the current workspace using relative paths. Keep the change small. "
         "Do not access outside the workspace, the web, cloud services, or subagents." + host_note + " "
-        "Be concise: do not repeat setup or verification loops; stop as soon as the acceptance criteria are met. "
+        "Report rules: put workspace-relative files you wrote in changed_paths only. "
+        "artifact_refs MUST be [] unless you are citing a controller artifact ID (for example E-001 or R-001) shown in your task/status; "
+        "never put workspace file paths in artifact_refs. Leave checks: [] unless citing a controller evidence ref. "
+        + retry_note + " "
+        "Be concise: keep summary under 80 words and each blocker under 30 words; do not repeat setup or verification loops; stop as soon as the acceptance criteria are met. "
         "When finished, return ONLY the single JSON report object specified in your agent instructions, "
         "starting with { and with no markdown fences or prose before/after it. "
         "No absolute paths, no secrets. Use status \"review\" for a completed attempt; controller will run the acceptance check."
@@ -1068,6 +1628,7 @@ def _sandbox_args(
     task_id: str,
     control_dir: Path,
     host_access: bool = False,
+    render_access: bool = False,
 ) -> tuple[list[str], dict]:
     data_dir = ensure_private_dir(task_dir / "worker-data")
     state_dir = ensure_private_dir(task_dir / "worker-state")
@@ -1077,9 +1638,16 @@ def _sandbox_args(
         key_bind = ["--dir", "/run", "--dir", "/run/hybrid", "--ro-bind", str(key_path), "/run/hybrid/local.key"]
     else:
         key_bind = []
+    render_binds: list[str] = []
+    path_extra = ""
+    if render_access:
+        # Managed local rendering route (R3.5): expose the lifecycle controller
+        # (visual-ai-control) read-only so the worker can drive engines through
+        # it; direct engine ports stay unreachable. No-op when the route is absent.
+        render_binds, path_extra = rendering.sandbox_route_args()
     env = {
         "HOME": "/tmp/home",
-        "PATH": f"{paths.HOME}/.opencode/bin:/usr/bin:/bin",
+        "PATH": f"{paths.HOME}/.opencode/bin:/usr/bin:/bin" + (f":{path_extra}" if path_extra else ""),
         "LANG": "C.UTF-8",
         "TERM": "dumb",
         "TMPDIR": "/tmp",
@@ -1134,6 +1702,7 @@ def _sandbox_args(
         *home_dirs,
         "--ro-bind", str(home / ".opencode" / "bin"), str(home / ".opencode" / "bin"),
         *key_bind,
+        *render_binds,
         "--ro-bind", str(xdg_root), "/config",
         "--ro-bind", str(control_dir), "/control",
         "--bind", str(data_dir), "/data",
@@ -1160,6 +1729,13 @@ def _sandbox_args(
     return cmd, env
 
 
+def _worker_timeout(meta: dict, task: dict, default: float) -> float:
+    """Reserve time for subprocess teardown and reporting before inactivity."""
+    window = float((meta.get("caps") or {}).get("watchdog_inactivity_s") or 900)
+    limit = min(float(task.get("timeout_s") or default), window * 0.8)
+    return min(limit, 240) if task["role"].endswith("-reviewer") else limit
+
+
 def run_worker(run_dir: Path, run_meta: dict, task: dict) -> dict:
     role_cfg = (load_roles().get("local") or {}).get(task["role"]) or {}
     agent = role_cfg.get("agent") or task["role"]
@@ -1169,7 +1745,7 @@ def run_worker(run_dir: Path, run_meta: dict, task: dict) -> dict:
     task_dir = ensure_private_dir(run_dir / "tasks" / task["id"])
     xdg_root = task_dir / f"worker-xdg-{attempt}"
     host_access = bool(run_meta.get("host_access"))
-    session_role = "reviewer" if task["role"] == "deepseek-reviewer" else "worker"
+    session_role = "reviewer" if task["role"].endswith("-reviewer") else "worker"
     opencode_runtime.build_xdg_config(
         xdg_root,
         run_dir,
@@ -1202,6 +1778,7 @@ def run_worker(run_dir: Path, run_meta: dict, task: dict) -> dict:
             task["id"],
             run_dir / "control",
             host_access=bool(run_meta.get("host_access")),
+            render_access=bool(run_meta.get("render_access")),
         )
         cmd += [prompt]
         p = subprocess.Popen(
@@ -1252,8 +1829,10 @@ def run_worker(run_dir: Path, run_meta: dict, task: dict) -> dict:
             close_fds=True,
         )
     write_text_private(run_dir / "control" / "worker_pid", str(p.pid) + "\n", 0o600)
-    default_timeout = 1200 if host_access else 300
-    timeout = float(task.get("timeout_s") or default_timeout)
+    # 2026-12-20: local resident models (e.g. NemoChonk 95B) need more than
+    # 5 minutes for one 48K-token agentic turn; 900s keeps the watchdog window.
+    default_timeout = 1200 if host_access else 900
+    timeout = _worker_timeout(run_meta, task, default_timeout)
     try:
         raw_out, raw_err = p.communicate(timeout=timeout)
         exit_code = p.returncode
@@ -1327,18 +1906,60 @@ def delegate_task(run_dir: Path, task_id: str) -> dict:
             return {"ok": False, "error": "task_in_review", "report_ref": task.get("report_ref")}
         if state == "blocked":
             return {"ok": False, "error": "task_blocked", "blocker": task.get("blocker")}
+        if media_gate.scoped(meta, task):
+            try:
+                media_gate.contract(meta, task)
+            except media_gate.Hold as exc:
+                return media_gate.hold(task, str(exc))
         deps = task.get("dependencies") or []
+        for dep in deps:
+            parent = ledger['tasks'].get(dep)
+            if parent and parent['state'] == 'completed':
+                try:
+                    decision = media_gate.verify(run_dir, meta, ledger, parent, True)
+                except media_gate.Hold as exc:
+                    return media_gate.hold(parent, str(exc))
+                if decision and not decision['eligible']:
+                    return {'ok': False, 'error': 'media_parent_ineligible'}
         unfinished = [d for d in deps if (ledger["tasks"].get(d) or {}).get("state") != "completed"]
         if unfinished:
             return {"ok": False, "error": "dependency_blocked", "pending": len(unfinished)}
+        continuous = _continuous_loop(meta)
         last_class = task.get("last_failure_class")
-        if last_class and int((task.get("failure_counts") or {}).get(last_class, 0)) >= 2:
-            task["state"] = "needs_approval"
-            add_event(ledger, "retry_limit", task_id=task_id, failure_class=last_class)
-            return {"ok": False, "error": "escalation_required", "failure_class": last_class}
-        if int(task.get("attempts") or 0) >= 4:
-            task["state"] = "needs_approval"
-            return {"ok": False, "error": "too_many_attempts"}
+        last_count = int((task.get("failure_counts") or {}).get(last_class, 0)) if last_class else 0
+        if last_class and last_count >= 2:
+            if continuous and last_class in AUTO_RETRY_CLASSES:
+                if last_count >= CONTINUOUS_AUTO_RETRY_LIMIT or int(task.get("attempts") or 0) >= CONTINUOUS_MAX_ATTEMPTS:
+                    task["state"] = "blocked"
+                    task["blocker"] = f"auto_retry_exhausted:{last_class}"
+                    task["decision_required"] = None
+                    add_event(ledger, "retry_limit", task_id=task_id, failure_class=last_class, auto_retry=True)
+                    return {"ok": False, "error": "retry_exhausted", "failure_class": last_class, "state": "blocked"}
+            else:
+                task["state"] = "needs_approval"
+                add_event(ledger, "retry_limit", task_id=task_id, failure_class=last_class)
+                return {"ok": False, "error": "escalation_required", "failure_class": last_class}
+        max_attempts = CONTINUOUS_MAX_ATTEMPTS if continuous else 4
+        if int(task.get("attempts") or 0) >= max_attempts:
+            task["state"] = "blocked" if continuous else "needs_approval"
+            if continuous:
+                task["blocker"] = "auto_retry_exhausted:attempts"
+                task["decision_required"] = None
+            return {"ok": False, "error": "too_many_attempts", "state": task["state"]}
+        # Global infra breaker: a known infrastructure blocker stops dispatch
+        # BEFORE any attempt is consumed (incident hy-20261220-134718-baa985).
+        if meta.get("infra_blockers"):
+            blk = breaker.dispatch_blocked(meta, task.get("role"), "local_unavailable")
+            if blk:
+                add_event(ledger, "infra_dispatch_blocked", task_id=task_id, fingerprint=blk.get("fingerprint"))
+                return {
+                    "ok": False,
+                    "error": "infra_blocked",
+                    "fingerprint": blk.get("fingerprint"),
+                    "state": blk.get("state"),
+                    "remedy": blk.get("remedy"),
+                    "planning_paused": bool(meta.get("planning_paused")),
+                }
         task["attempts"] = int(task.get("attempts") or 0) + 1
         task["state"] = "running"
         task["updated_at"] = now_iso()
@@ -1355,16 +1976,44 @@ def delegate_task(run_dir: Path, task_id: str) -> dict:
             "model": ((load_roles().get("local") or {}).get(task_snapshot["role"]) or {}).get("route"),
         },
     )
+    continuous_loop = _continuous_loop(meta)
     res = resources.ensure_role_ready(run_dir, meta["run_id"], task_snapshot["role"])
     if not res.get("ok"):
+        if res.get("error") == "admission_busy":
+            # Transient admission contention is not a worker failure: keep the
+            # task queued and do not burn attempts or failure budget on it.
+            with store.locked() as ledger:
+                task = ledger["tasks"][task_id]
+                task["attempts"] = max(0, int(task.get("attempts") or 0) - 1)
+                task["state"] = "queued"
+                task["blocker"] = "admission_busy"
+                task["decision_required"] = None
+                task["updated_at"] = now_iso()
+                add_event(ledger, "admission_queued", task_id=task_id)
+                st = task["state"]
+            telemetry.append_metric(
+                run_dir,
+                {"event": "admission_queued", "task_id": task_id, "role": task_snapshot["role"], "reason": "admission_busy"},
+            )
+            return {"ok": False, "error": "admission_queued", "reason": "admission_busy", "state": "queued"}
         with store.locked() as ledger:
             task = ledger["tasks"][task_id]
-            st = _record_failure(ledger, task, "local_unavailable", "resource")
+            st = _record_failure(ledger, task, "local_unavailable", "resource", continuous_loop=continuous_loop)
+        # Global breaker: fingerprint this infrastructure failure so repeated
+        # occurrences dedup, pause planning and trigger bounded recovery.
+        fp = breaker.fingerprint("local_unavailable", "resource", res.get("error"), task_snapshot["role"])
+        _record_infra_failure(
+            run_dir, meta, fp,
+            role=task_snapshot["role"],
+            detail=str(res.get("error") or ""),
+            task_id=task_id,
+            remedy=res.get("remedy"),
+        )
         telemetry.append_metric(
             run_dir,
-            {"event": "worker_end", "task_id": task_id, "role": task_snapshot["role"], "outcome": "local_unavailable", "error": res.get("error")},
+            {"event": "worker_end", "task_id": task_id, "role": task_snapshot["role"], "outcome": "local_unavailable", "error": res.get("error"), "fingerprint": fp},
         )
-        return {"ok": False, "error": "local_unavailable", "reason": res.get("error"), "state": st}
+        return {"ok": False, "error": "local_unavailable", "reason": res.get("error"), "state": st, "fingerprint": fp}
     request_id = f"{meta['run_id']}-{task_id}-{task_snapshot['attempts']}"
     lease = resources.acquire_lease(request_id, res["registry_id"], deadline_s=300)
     decision = lease.get("decision") if isinstance(lease, dict) else None
@@ -1376,12 +2025,15 @@ def delegate_task(run_dir: Path, task_id: str) -> dict:
             with store.locked() as ledger:
                 task = ledger["tasks"][task_id]
                 task["state"] = "queued"
+                task["attempts"] = max(0, task["attempts"] - 1)
                 add_event(ledger, "admission_queued", task_id=task_id)
             return {"ok": False, "error": "admission_queued", "retry_after_ms": lease.get("retry_after_ms") if isinstance(lease, dict) else None}
         with store.locked() as ledger:
             task = ledger["tasks"][task_id]
-            st = _record_failure(ledger, task, "local_unavailable", "admission")
-        return {"ok": False, "error": "admission_rejected", "state": st}
+            st = _record_failure(ledger, task, "local_unavailable", "admission", continuous_loop=continuous_loop)
+        fp = breaker.fingerprint("local_unavailable", "admission", "admission_rejected", task_snapshot["role"])
+        _record_infra_failure(run_dir, meta, fp, role=task_snapshot["role"], detail="admission_rejected", task_id=task_id)
+        return {"ok": False, "error": "admission_rejected", "state": st, "fingerprint": fp}
     lease_id = resources.lease_id_from(lease) if isinstance(lease, dict) else None
     # The gateway auto-admits each actual model stream. Holding a separate
     # decode lease across the worker subprocess would deadlock slow models
@@ -1449,8 +2101,8 @@ def delegate_task(run_dir: Path, task_id: str) -> dict:
         failure_class = "worker_timeout" if parsed_res.get("timed_out") else "worker_failed"
         with store.locked() as ledger:
             task = ledger["tasks"][task_id]
-            st = _record_failure(ledger, task, failure_class, "worker")
-        return {"ok": False, "error": failure_class, "state": st}
+            st = _record_failure(ledger, task, failure_class, "worker", continuous_loop=continuous_loop)
+        return {"ok": False, "error": failure_class, "state": st, "blocker": task.get("blocker")}
 
     validation = report.validate_report(parsed_res.get("text", ""), task_snapshot, store.read(), Path(meta["target_path"]))
     if not validation.get("ok"):
@@ -1464,7 +2116,8 @@ def delegate_task(run_dir: Path, task_id: str) -> dict:
             failure_class = "report_invalid"
         with store.locked() as ledger:
             task = ledger["tasks"][task_id]
-            st = _record_failure(ledger, task, failure_class, "report_validation")
+            st = _record_failure(ledger, task, failure_class, "report_validation", continuous_loop=continuous_loop)
+            task["last_report_errors"] = errors[:4]
             add_event(ledger, "report_rejected", task_id=task_id, codes=errors[:4])
         telemetry.append_metric(
             run_dir,
@@ -1476,9 +2129,15 @@ def delegate_task(run_dir: Path, task_id: str) -> dict:
                 "raw_chars": len(parsed_res.get("text", "")),
             },
         )
-        return {"ok": False, "error": "report_rejected", "reason": first, "state": st}
+        return {"ok": False, "error": "report_rejected", "reason": first, "state": st, "blocker": task.get("blocker")}
 
     clean_report = validation["report"]
+    if validation.get("normalizations"):
+        telemetry.append_metric(
+            run_dir,
+            {"event": "report_normalized", "task_id": task_id,
+             "fields": validation["normalizations"]},
+        )
     with store.locked() as ledger:
         task = ledger["tasks"][task_id]
         task_dir = ensure_private_dir(run_dir / "tasks" / task_id)
@@ -1498,9 +2157,21 @@ def delegate_task(run_dir: Path, task_id: str) -> dict:
             task["blocker"] = None
         task["decision_required"] = clean_report.get("decision_required")
         task["last_check_pass"] = False
+        task["last_report_errors"] = None
         task["updated_at"] = now_iso()
         add_event(ledger, "report_validated", task_id=task_id, report_ref=ref, state=task["state"])
         state = task["state"]
+    # Render metering (R3.4): validated worker reports listing video outputs
+    # increment the run's renders_used counter (unmetered renders are still
+    # measured; bounded renders are still limited by budget.assess).
+    if meta.get("render_access"):
+        metered = rendering.meter_report(clean_report)
+        if metered.get("count"):
+            def mutate_renders(m, n=metered["count"]):
+                m["renders_used"] = int(m.get("renders_used") or 0) + n
+
+            update_run(run_dir, mutate_renders)
+            rendering.record_render_metrics(run_dir, task_snapshot["role"], metered, task_id)
     report_json_text = json.dumps(clean_report, separators=(",", ":"))
     telemetry.append_metric(
         run_dir,
@@ -1563,10 +2234,10 @@ def add_task_from_cloud(run_dir: Path, args: dict) -> dict:
         if bad:
             return {"ok": False, "error": f"forbidden_{name}:{bad}"}
     role = args.get("role", "qwen4-worker")
-    if role not in ("qwen4-worker", "deepseek-reviewer"):
+    if role not in ("qwen4-worker", "deepseek-reviewer", "nemochonk-reviewer"):
         return {"ok": False, "error": "invalid_role"}
-    kind = args.get("kind") or ("review" if role == "deepseek-reviewer" else "work")
-    if role == "deepseek-reviewer" and kind != "review":
+    kind = args.get("kind") or ("review" if role.endswith("-reviewer") else "work")
+    if role.endswith("-reviewer") and kind != "review":
         return {"ok": False, "error": "review_role_requires_review_kind"}
     if role == "qwen4-worker" and kind != "work":
         return {"ok": False, "error": "worker_role_requires_work_kind"}
@@ -1597,10 +2268,29 @@ def add_task_from_cloud(run_dir: Path, args: dict) -> dict:
     if not isinstance(dependencies, list) or len(dependencies) > 5 or any(not isinstance(d, str) for d in dependencies):
         return {"ok": False, "error": "invalid_dependencies"}
     meta = read_json(run_dir / "run.json") or {}
+    # R4.5/R4.8: cloud planning pauses while deterministic infrastructure
+    # recovery is in progress; refuse to churn tasks against a dead dependency.
+    if breaker.planning_paused(meta):
+        open_fps = [fp for fp, _ in breaker.list_open(meta)]
+        return {
+            "ok": False,
+            "error": "planning_paused",
+            "reason": meta.get("planning_pause_reason"),
+            "fingerprints": open_fps[:5],
+            "remedy": "Deterministic infrastructure recovery is in progress; do not add tasks. Call status and wait for the recovery alert.",
+        }
     max_tasks = int((meta.get("caps") or {}).get("max_tasks") or 8)
     store = LedgerStore(run_dir)
     with store.locked() as ledger:
         tasks = ledger.setdefault("tasks", {})
+        if kind == "review":
+            for existing in tasks.values():
+                if (existing.get("kind") == "review"
+                        and existing["goal"].split() == goal.split()
+                        and existing["acceptance"].split() == acceptance.split()
+                        and existing.get("dependencies", []) == dependencies):
+                    return {"ok": False, "error": "duplicate_review", "task_id": existing["id"],
+                            "state": existing["state"], "blocker": existing.get("blocker")}
         if len(tasks) >= max_tasks:
             return {"ok": False, "error": "too_many_tasks"}
         missing_dep = [d for d in dependencies if d not in tasks]
@@ -1747,12 +2437,16 @@ def check_task(run_dir: Path, task_id: str) -> dict:
             return {"ok": False, "error": "task_not_in_review", "state": task.get("state")}
         if not task.get("report_ref"):
             return {"ok": False, "error": "missing_report"}
+        try:
+            decision = media_gate.verify(run_dir, meta, ledger, task, bool(task.get('last_check_pass')))
+        except media_gate.Hold as exc:
+            return media_gate.hold(task, str(exc))
         if task.get("last_check_pass"):
             refs = list(task.get("evidence_refs") or [])
             for ref in reversed(refs):
                 art = (ledger.get("artifacts") or {}).get(ref)
                 if isinstance(art, dict) and art.get("result") == "pass":
-                    return {"ok": True, "task_id": task_id, "check": "pass", "evidence_ref": ref, "state": task["state"], "cached": True}
+                    return {"ok": True, "task_id": task_id, "check": "pass", "evidence_ref": ref, "state": task["state"], "cached": True, **({"media": decision} if decision else {})}
         kind = task.get("kind")
         task_snapshot = dict(task)
         commands = list(task.get("commands") or [])
@@ -1780,6 +2474,17 @@ def check_task(run_dir: Path, task_id: str) -> dict:
         }
     with store.locked() as ledger:
         task = ledger["tasks"][task_id]
+        if task != task_snapshot:
+            return {"ok": False, "error": "task_changed_during_check"}
+        try:
+            current = media_gate.verify(run_dir, read_json(run_dir / 'run.json'), ledger, task)
+        except media_gate.Hold as exc:
+            return media_gate.hold(task, str(exc))
+        if current != decision:
+            return media_gate.hold(task, 'media_changed_during_check')
+        if decision:
+            evidence['media'] = decision
+            task['media_eligible'] = passed and decision['eligible']
         ev_dir = ensure_private_dir(run_dir / "tasks" / task_id / "evidence")
         # allocate ref before writing file path by temporary name
         from .ledger import next_ref
@@ -1799,13 +2504,19 @@ def check_task(run_dir: Path, task_id: str) -> dict:
             state = task["state"]
         else:
             task["last_check_pass"] = False
-            state = _record_failure(ledger, task, "acceptance_failed", "acceptance_check")
+            state = _record_failure(
+                ledger,
+                task,
+                "acceptance_failed",
+                "acceptance_check",
+                continuous_loop=_continuous_loop(meta),
+            )
             add_event(ledger, "check_fail", task_id=task_id, evidence_ref=ref)
     telemetry.append_metric(
         run_dir,
         {"event": "check_result", "task_id": task_id, "check": "pass" if passed else "fail", "evidence_ref": ref, "state": state},
     )
-    return {"ok": True, "task_id": task_id, "check": "pass" if passed else "fail", "evidence_ref": ref, "state": state}
+    return {"ok": True, "task_id": task_id, "check": "pass" if passed else "fail", "evidence_ref": ref, "state": state, **({"media": decision} if decision else {})}
 
 
 def close_task(run_dir: Path, task_id: str) -> dict:
@@ -1825,6 +2536,10 @@ def close_task(run_dir: Path, task_id: str) -> dict:
             return {"ok": False, "error": "missing_report"}
         if not task.get("last_check_pass"):
             return {"ok": False, "error": "check_not_passed"}
+        try:
+            decision = media_gate.verify(run_dir, read_json(run_dir / 'run.json'), ledger, task, True)
+        except media_gate.Hold as exc:
+            return media_gate.hold(task, str(exc))
         pass_evidence = None
         for ref in reversed(task.get("evidence_refs") or []):
             art = (ledger.get("artifacts") or {}).get(ref)
@@ -1841,6 +2556,7 @@ def close_task(run_dir: Path, task_id: str) -> dict:
             "ok": True,
             "task_id": task_id,
             "state": "completed",
+            **({"media": decision} if decision else {}),
             "report_ref": task["report_ref"],
             "evidence_refs": list(task.get("evidence_refs") or []),
         }

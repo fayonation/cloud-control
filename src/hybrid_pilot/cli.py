@@ -8,12 +8,38 @@ import re
 import sys
 from pathlib import Path
 
-from . import budget, controller, paths, resources, snapshot, visual
+from . import alerts, budget, controller, paths, preflight, rendering, resources, snapshot, visual, watchdog_daemon
 from .paths import CONFIG_DIR, OPENCODE_DIR, PILOT_ROOT, ensure_private_dir, read_json, resolve_run_dir
 
 
 def _print_json(obj) -> None:
     print(json.dumps(obj, indent=2, sort_keys=True))
+
+
+def _resolve_handoff_flag(args, caps: dict) -> bool:
+    """Explicit flag wins; otherwise default on for continuous-loop profiles."""
+    if getattr(args, "allow_model_handoff", None) is True:
+        return True
+    if getattr(args, "no_model_handoff", None) is True:
+        return False
+    return bool(caps.get("continuous_loop"))
+
+
+def _fmt_cap(value) -> str:
+    """Render a cap with its explicit semantics: '28800 (bounded)', '0 (disabled)', 'unmetered'."""
+    semantics = budget.cap_semantics(value)
+    if semantics == "unmetered":
+        return "unmetered"
+    return f"{value} ({semantics})"
+
+
+def _resolve_notify_session(flag_value: str | None) -> str | None:
+    """Origin-session capture: explicit flag, then env fallbacks."""
+    for candidate in (flag_value, os.environ.get("HYBRID_ORIGIN_SESSION"), os.environ.get("OPENCODE_SESSION_ID")):
+        value = str(candidate or "").strip()
+        if value.startswith("ses_"):
+            return value
+    return None
 
 
 def cmd_run(args) -> int:
@@ -42,6 +68,10 @@ def cmd_run(args) -> int:
             return 2
         caps["hours"] = args.hours
         caps["wall_seconds"] = int(round(args.hours * 3600))
+        if profile == "long_session":
+            # A continuous worker loop needs local worker time across the full
+            # requested window; keep cloud spend/attempt caps unchanged.
+            caps["local_gpu_seconds"] = max(int(caps.get("local_gpu_seconds") or 0), int(round(args.hours * 3600)))
     else:
         caps.setdefault("hours", round(float(caps.get("wall_seconds") or 0) / 3600.0, 3))
     if args.cloud_usd is not None:
@@ -62,6 +92,9 @@ def cmd_run(args) -> int:
         "run checks, and close only passing tasks. Report the final task states briefly."
     )
     if args.dry_run:
+        notify_session = _resolve_notify_session(args.notify_session)
+        allow_handoff = _resolve_handoff_flag(args, caps)
+        requires_render = rendering.job_requires_rendering(prompt, args.requires_rendering)
         print("Hybrid Agent Lab activation (dry-run)")
         print("Team: hybrid-agent-lab")
         print(f"Orchestrator: {args.orchestrator} ({orch_cfg.get('route')})")
@@ -69,11 +102,16 @@ def cmd_run(args) -> int:
         print(f"Budget profile: {profile}")
         print(
             f"Budget: cloud_usd<={caps.get('cloud_usd')} cloud_attempts<={caps.get('cloud_attempts')} "
-            f"wall_seconds<={caps.get('wall_seconds')} local_gpu_seconds<={caps.get('local_gpu_seconds')} renders<={caps.get('renders')}"
+            f"wall_seconds<={caps.get('wall_seconds')} local_gpu_seconds<={_fmt_cap(caps.get('local_gpu_seconds'))} "
+            f"renders<={_fmt_cap(caps.get('renders'))}"
         )
         print(f"Hours: {caps.get('hours')} (profile max {max_hours}h)")
         print(f"Target: {target}")
         print(f"Pilot: {PILOT_ROOT}")
+        print(f"Model handoff: {'managed switch allowed' if allow_handoff else 'fail-closed on foreign resident'}")
+        print(f"Rendering: {'required (managed route)' if requires_render else 'not required'}")
+        print(f"Watchdog: {'enabled' if not args.no_watchdog else 'disabled (--no-watchdog)'}")
+        print(f"Origin-session alerts: {notify_session or 'none (file/desktop only)'}")
         if args.host_access:
             print("Host access: approved host-level mode enabled for workers")
         return 0
@@ -84,6 +122,7 @@ def cmd_run(args) -> int:
         except Exception as exc:
             print(f"error: cannot read task file: {type(exc).__name__}", file=sys.stderr)
             return 2
+    notify_session = _resolve_notify_session(args.notify_session)
     try:
         run_dir, meta = controller.create_run(
             target,
@@ -93,6 +132,10 @@ def cmd_run(args) -> int:
             task_specs=task_specs,
             run_id=args.run_id,
             host_access=args.host_access,
+            notify_session=notify_session,
+            allow_model_handoff=_resolve_handoff_flag(args, caps),
+            watchdog_enabled=not args.no_watchdog,
+            requires_rendering=args.requires_rendering,
         )
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -104,16 +147,31 @@ def cmd_run(args) -> int:
     print(f"Budget profile: {profile}")
     print(
         f"Budget: cloud_usd<={caps.get('cloud_usd')} cloud_attempts<={caps.get('cloud_attempts')} "
-        f"wall_seconds<={caps.get('wall_seconds')} local_gpu_seconds<={caps.get('local_gpu_seconds')} renders<={caps.get('renders')}"
+        f"wall_seconds<={caps.get('wall_seconds')} local_gpu_seconds<={_fmt_cap(caps.get('local_gpu_seconds'))} "
+        f"renders<={_fmt_cap(caps.get('renders'))}"
     )
     print(f"Hours: {meta.get('hours')} deadline={meta.get('deadline_at')}")
     print(f"Target: {meta['target_path']}")
     print(f"Pilot: {PILOT_ROOT}")
+    print(f"Model handoff: {'managed switch allowed' if meta.get('allow_model_handoff') else 'fail-closed on foreign resident'}")
+    print(f"Rendering: {'required (managed route)' if meta.get('requires_rendering') else 'not required'}")
+    # Readiness summary before any cloud spend (R1/R6.5): deterministic
+    # preflight + alert/watchdog status. Zero cloud attempts consumed.
+    if meta.get("requires_rendering"):
+        print("Render preflight runs under supervisor lock with resident restoration.")
+        pf_report = None
+    else:
+        pf_report = preflight.run_preflight(run_dir=run_dir, run_meta=meta, recover=True)
+        print(f"Preflight: {pf_report.get('state')} ({len(pf_report.get('checks') or [])} capabilities checked)")
+        for line in preflight.summarize_report(pf_report).splitlines():
+            print("  " + line)
+    channels = alerts.alert_channels_available(meta)
+    print(f"Watchdog: {'enabled' if (meta.get('watchdog') or {}).get('enabled', True) else 'disabled'}; alerts: audit file + desktop={channels['desktop']} + origin chat={'yes' if channels['origin_chat'] else 'no'}")
     if meta.get("host_access"):
         print("Host access: approved host-level mode enabled for workers")
     sys.stdout.flush()
     try:
-        result = controller.supervise_run(run_dir, prompt, orchestrator=args.orchestrator)
+        result = controller.supervise_run(run_dir, prompt, orchestrator=args.orchestrator, preflight_report=pf_report)
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -303,6 +361,69 @@ def cmd_cleanup_model(args) -> int:
     return 0 if res.get("ok") else 2
 
 
+def cmd_preflight(args) -> int:
+    """Standalone deterministic preflight (zero cloud attempts)."""
+    target = Path(args.target).expanduser().resolve() if args.target else None
+    run_dir = None
+    run_meta = None
+    if args.run_id:
+        try:
+            run_dir = resolve_run_dir(args.run_id)
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        run_meta = read_json(run_dir / "run.json", {}) or {}
+        if target is None:
+            tp = run_meta.get("target_path")
+            target = Path(tp) if tp else None
+    prompt = args.prompt if args.prompt is not None else (run_meta or {}).get("prompt")
+    report = preflight.run_preflight(
+        run_dir=run_dir,
+        run_meta=run_meta,
+        target=target,
+        prompt=prompt,
+        requires_rendering=args.requires_rendering,
+        session_dir=args.session_dir,
+        recover=not args.no_recover,
+    )
+    if args.json:
+        _print_json(report)
+    else:
+        print(f"Preflight: {report.get('state')} (run_ready={report.get('run_ready')})")
+        print(preflight.summarize_report(report))
+    return 0 if report.get("run_ready") else 2
+
+
+def cmd_watchdog(args) -> int:
+    """Run the independent watchdog loop (foreground; launcher spawns detached)."""
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    result = watchdog_daemon.run_watchdog(
+        run_dir,
+        interval_s=args.interval,
+        max_runtime_s=args.max_runtime,
+        one_shot=args.one_shot,
+    )
+    _print_json(result)
+    return 0
+
+
+def cmd_restore_model(args) -> int:
+    """Restore the owner's original resident model after a managed handoff."""
+    from . import handoff
+
+    if args.recover_stale:
+        results = handoff.recover_stale()
+        _print_json({"recovered_stale": results})
+        return 0
+    res = handoff.restore()
+    _print_json(res)
+    return 0 if res.get("ok") else 2
+
+
 def cmd_visual_smoke(args) -> int:
     try:
         if args.run_id:
@@ -345,6 +466,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--local-gpu-seconds", type=float, default=None)
     r.add_argument("--run-id", default=None)
     r.add_argument("--dry-run", action="store_true")
+    r.add_argument("--notify-session", default=None, help="origin OpenCode session id (ses_...) for critical run alerts; env fallbacks HYBRID_ORIGIN_SESSION / OPENCODE_SESSION_ID")
+    r.add_argument("--no-watchdog", action="store_true", help="do not start the independent watchdog process")
+    r.add_argument("--requires-rendering", action="store_true", default=None, help="declare the job needs managed local rendering (default: detected from the prompt)")
+    handoff_group = r.add_mutually_exclusive_group()
+    handoff_group.add_argument("--allow-model-handoff", action="store_true", default=None, help="allow managed local model handoff for this authorized job")
+    handoff_group.add_argument("--no-model-handoff", action="store_true", default=None, help="forbid managed handoff; fail closed on a foreign resident (legacy behavior)")
     r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("status", help="show a run's status")
@@ -392,6 +519,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("cleanup-model", help="stop only the local model loaded by this pilot, if idle")
     c.set_defaults(func=cmd_cleanup_model)
+
+    pf = sub.add_parser("preflight", help="deterministic readiness preflight (zero cloud attempts)")
+    pf.add_argument("--target", default=None, help="target workspace to verify")
+    pf.add_argument("--run-id", default=None, help="verify an existing run's capabilities")
+    pf.add_argument("--prompt", default=None, help="job prompt for requirement detection")
+    pf.add_argument("--requires-rendering", action="store_true", default=None, help="force rendering-requirement detection on")
+    pf.add_argument("--session-dir", default=None, help="session working directory for the capability check")
+    pf.add_argument("--no-recover", action="store_true", help="report only; do not attempt authorized recovery")
+    pf.add_argument("--json", action="store_true")
+    pf.set_defaults(func=cmd_preflight)
+
+    wd = sub.add_parser("watchdog", help="run the independent run watchdog (foreground loop)")
+    wd.add_argument("--run-id", required=True)
+    wd.add_argument("--interval", type=float, default=30.0, help="seconds between checks")
+    wd.add_argument("--max-runtime", type=float, default=None, help="exit after this many seconds")
+    wd.add_argument("--one-shot", action="store_true", help="check once and exit")
+    wd.set_defaults(func=cmd_watchdog)
+
+    rm = sub.add_parser("restore-model", help="restore the owner's original resident model after a managed handoff")
+    rm.add_argument("--recover-stale", action="store_true", help="restore obligations left by runs that are no longer active")
+    rm.set_defaults(func=cmd_restore_model)
 
     v = sub.add_parser("visual-smoke", help="run synthetic local image + deterministic video QA")
     v.add_argument("--run-id", default=None)

@@ -70,10 +70,45 @@ orchestrator segments, requeue interrupted running tasks, pass only a sanitized 
 checkpoint to the next segment and never replay completed tasks. A deadline is persisted
 in `run.json` + `deadline.json` and is kept (not extended) on resume. A non-blocking
 `supervisor.lock` prevents duplicate supervisors; `heartbeat.json` and
-`logs/journal.jsonl` record progress; a no-progress watchdog stops only the pilot-owned
-cloud process after `watchdog_inactivity_s` (900 s default) and two consecutive no-progress
-segments end the run as `needs_approval` with blocker `no_progress`. Workspace baseline +
+`logs/journal.jsonl` record progress. Progress is measured by productive metrics only
+(completed tasks, validated reports, evidence refs, local GPU seconds, renders) — task
+churn no longer resets the no-progress guard, and a configured window with zero
+productive work (`zero_progress_alert_s`, 900 s default for `long_session`) pauses the
+run as `zero_productive_work` with an owner alert. A separate pilot-owned watchdog
+process (`watchdog_daemon.py`, disable with `--no-watchdog`) reads run files only and
+alerts on stale heartbeats, zero-productive windows, open infra blockers, budget limits
+and deadline overrun; the in-supervisor no-progress watchdog still stops only the
+pilot-owned cloud process after `watchdog_inactivity_s` (900 s default) and two
+consecutive no-progress segments end the run as `needs_approval`. Workspace baseline +
 bounded checkpoints (newest `checkpoint_keep`, default 3) live under the run directory.
+
+Since the 2026-12-20 infrastructure repair (`tests/test_infra_repair.py`):
+
+- **Preflight** (`bin/hybrid preflight`, and automatically before the first cloud
+  segment): deterministic PASS/RECOVERABLE/BLOCKED readiness check over launcher,
+  capability, workspace, roles/routes, gateway, admission, resource fit, model-switch
+  feasibility, services, managed render route, outputs, job/profile compatibility,
+  alert channels and limits. BLOCKED finalizes `needs_approval` with zero cloud
+  attempts; authorized recovery runs before blockers are declared.
+- **Managed model handoff** (default on for `continuous_loop` runs; owner-authorized):
+  pause admission → bounded drain → engine-switcher switch → bounded real inference
+  probe → resume admission; never force-stops an active chat, never substitutes
+  models; the previous resident is restored idle-only at run end (obligation persisted
+  in `runs/_state/model_handoff.json`; `bin/hybrid restore-model --recover-stale`
+  cleans up dead runs). `--allow-model-handoff` / `--no-model-handoff` override.
+- **Circuit breakers**: infra failures are fingerprinted and deduplicated; after the
+  threshold a global blocker stops per-task retries (no cloud attempts burned), pauses
+  planning, and runs bounded backoff recovery; verified recovery requeues tasks,
+  exhaustion escalates to a critical owner alert.
+- **Owner alerts** (`alerts.py`): critical conditions fan out to `alerts.jsonl`, the
+  journal, run warnings, desktop notification and — when recorded — the originating
+  conversation, with (condition, fingerprint) dedup + cooldown so supervisor and
+  watchdog never double-notify.
+- **Rendering policy**: explicit cap semantics (`0`=disabled, `N`=bounded,
+  `null`/`unmetered`=measured but not a limit; unknown fails closed). Cloud caps stay
+  hard bounds. `long_session` local renders are unmetered; rendering jobs get the
+  read-only managed `visual-ai-control` route in the worker sandbox and validated
+  reports meter video outputs.
 
 The launcher prints an activation acknowledgement with team, run ID, orchestrator route,
 budget profile/hours/deadline, target path and pilot path before starting.
@@ -93,6 +128,9 @@ bin/hybrid export --run-id <id>              # review-only diff/new-files/manife
 bin/hybrid doctor                            # read-only config/tool/registry checks
 bin/hybrid visual-smoke                      # synthetic local image + deterministic video QA
 bin/hybrid cleanup-model                     # stop only a model loaded by this pilot, if idle
+bin/hybrid preflight --target <dir> [--prompt "..."] [--run-id <id>] [--json]  # standalone readiness check
+bin/hybrid watchdog --run-id <id> --one-shot # manual independent-watchdog check
+bin/hybrid restore-model [--recover-stale]   # restore the owner's original resident after a handoff
 ```
 
 `approve` records an explicit owner/operator decision for a `needs_approval` task

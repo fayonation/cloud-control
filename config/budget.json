@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "note": "Starting caps, not predictions or permission to spend. OpenCode Go usage is subscription allowance equivalent, not cash spending.",
+  "cap_semantics": "renders/local_gpu_seconds: 0 = disabled (capability off; any use trips the limit); N > 0 = bounded (warn at warn_fraction, limit at N); null or \"unmetered\" = authorized local capability (measured and reported, never a limit). Cloud caps are always hard bounds.",
   "setup_smoke": {
     "cloud_usd": 0.5,
     "cloud_attempts": 50,
@@ -33,15 +34,19 @@
     "cloud_attempts": 400,
     "wall_seconds": 28800,
     "local_gpu_seconds": 7200,
-    "renders": 0,
+    "renders": null,
     "warn_fraction": 0.7,
     "hours": 8,
     "max_hours": 24,
-    "max_tasks": 24,
+    "max_tasks": 96,
+    "max_cloud_segments": 144,
+    "continuous_loop": true,
     "run_disk_mb": 2048,
     "watchdog_inactivity_s": 900,
+    "zero_progress_alert_s": 900,
     "checkpoint_keep": 3,
     "approved_by_owner": "2026-12-18",
-    "note": "Owner requested merging Night Shift long-session capability on 2026-12-18. Caps are 4x first_trial (8 h default, 24 h max wall via --hours); stop at limits and pause for owner approval on any cap."
+    "cap_semantics_note": "renders/local_gpu_seconds: 0 = disabled (any use trips the limit); N > 0 = bounded; null or \"unmetered\" = authorized local capability, measured and reported but never a limit. Cloud caps (cloud_usd, cloud_attempts) are always hard bounds and never unmetered.",
+    "note": "Owner requested merging Night Shift long-session capability on 2026-12-18; owner clarified 2026-12-18 that long-session runs must loop until the 9h deadline without routine owner approval. Routine recoverable worker failures auto-retry with bounded feedback and then block that task so planning continues; continuous_loop replenishes tasks until deadline/caps. Genuine approval gates (budget/cloud cap, disk safety, forbidden reports) and STOP remain. Caps are 4x first_trial (8 h default, 24 h max wall via --hours). 2026-12-20 owner decision (infrastructure repair mission): renders is unmetered (null) for authorized local rendering — measured via validated worker reports, never a hard cap; rendering still requires the managed visual-ai-control route and stays governed by the circuit breaker, job scope and cloud caps."
   }
 }

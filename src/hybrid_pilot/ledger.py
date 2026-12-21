@@ -102,8 +102,8 @@ def seed_tasks(ledger: dict, specs: list[dict], allowed_target: Path) -> None:
         if not all(c.isalnum() or c in "-_" for c in task_id) or len(task_id) > 32:
             raise ValueError("task id must be 1-32 chars of letters/digits/-/_")
         role = raw.get("role", "qwen4-worker")
-        if role not in {"qwen4-worker", "deepseek-reviewer"}:
-            raise ValueError("task role must be qwen4-worker or deepseek-reviewer")
+        if role not in {"qwen4-worker", "deepseek-reviewer", "nemochonk-reviewer"}:
+            raise ValueError("task role must be qwen4-worker, deepseek-reviewer or nemochonk-reviewer")
         goal = raw.get("goal")
         acceptance = raw.get("acceptance")
         if not isinstance(goal, str) or not goal.strip() or len(goal) > 2000:
@@ -207,7 +207,7 @@ def sanitized_checkpoint(ledger: dict) -> dict:
             }
         )
     return {
-        "goal": "Continue only queued/review tasks; completed tasks must not be replayed.",
+        "goal": "Continue queued/review/retryable failed tasks and replenish the next task batch in loop mode; never replay completed tasks.",
         "tasks": tasks,
         "note": "Local checkpoint from authoritative ledger; all artifact contents remain local.",
     }

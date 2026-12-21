@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import time
 from pathlib import Path
 
 from . import paths
@@ -127,10 +126,68 @@ def _capacity_brief(cap: dict | None) -> dict:
     }
 
 
-def ensure_role_ready(run_dir: Path, run_id: str, role: str, timeout: float = 300.0) -> dict:
+def switch_model(required: str, timeout: float = 300.0, run_dir: Path | None = None) -> dict:
+    """Switch to `required` through the existing engine switcher only.
+
+    Includes the approved small-VRAM `--free-vram` path (park approved apps,
+    release idle ComfyUI/Maestro weights, restart them after the load). Never
+    force-stops an occupied model for a large/unknown shortfall.
+    Returns {ok, error?, used_free_vram}.
+    """
+    rc, out, err = _run(
+        [str(paths.LOCAL_MODEL_BIN), "switch", required, "--yes"],
+        timeout=timeout,
+    )
+    used_free_vram = False
+    if rc != 0 and rc != 124:
+        # If the switch failed only because a small amount of VRAM is held
+        # by an approved parkable/stoppable holder, use the existing engine
+        # switcher's --free-vram path. Never use it for large/unknown shortfalls.
+        check_rc, check_out, _ = _run(
+            [str(paths.LOCAL_MODEL_BIN), "freevram", "check", required, "--json"],
+            timeout=15,
+        )
+        covers = False
+        shortfall = None
+        coverable = []
+        if check_rc == 0:
+            try:
+                chk = json.loads(check_out)
+                covers = bool(chk.get("covers"))
+                shortfall = chk.get("shortfall")
+                coverable = chk.get("coverable") or []
+            except Exception:
+                covers = False
+                shortfall = None
+                coverable = []
+            if covers and isinstance(shortfall, (int, float)) and 0 <= shortfall <= 512:
+                rc, out, err = _run(
+                    [str(paths.LOCAL_MODEL_BIN), "switch", required, "--yes", "--free-vram"],
+                    timeout=timeout,
+                )
+                used_free_vram = rc == 0
+                if used_free_vram and run_dir is not None:
+                    append_metric(
+                        run_dir,
+                        {
+                            "event": "model_switch_free_vram",
+                            "to": required,
+                            "shortfall_mib": shortfall,
+                            "coverable": [c.get("name") for c in coverable if isinstance(c, dict)],
+                        },
+                    )
+    if rc == 0:
+        return {"ok": True, "used_free_vram": used_free_vram}
+    return {"ok": False, "error": "switch_timeout" if rc == 124 else "switch_failed"}
+
+
+def ensure_role_ready(run_dir: Path, run_id: str, role: str, timeout: float = 300.0, run_meta: dict | None = None) -> dict:
     """Ensure the exact local role model is resident using the existing switcher.
 
-    Never unloads a foreign resident. Returns a dict with ok/error/switched/duration.
+    Foreign residents are handled by the managed handoff (handoff.py) when the
+    run authorizes it (or the resident is pilot-manageable); otherwise the
+    legacy fail-closed `resident_occupied` behavior applies. Never unloads a
+    foreign resident by force. Returns a dict with ok/error/switched/probe.
     """
     if has_marker(run_dir, "STOP"):
         return {"ok": False, "error": "run_stopped"}
@@ -165,106 +222,41 @@ def ensure_role_ready(run_dir: Path, run_id: str, role: str, timeout: float = 30
             )
             return {"ok": False, "error": "admission_busy"}
 
-    ids = resident_ids()
-    switched = False
-    used_free_vram = False
-    duration = 0.0
-    if required not in ids:
-        if ids:
-            owned = read_owned() or {}
-            owned_id = owned.get("id") if isinstance(owned, dict) else None
-            if any(i != owned_id for i in ids):
-                append_metric(
-                    run_dir,
-                    {"event": "resource_blocked", "role": role, "reason": "resident_occupied", "residents": ids},
-                )
-                return {"ok": False, "error": "resident_occupied", "residents": ids}
-        started = time.monotonic()
-        rc, out, err = _run(
-            [str(paths.LOCAL_MODEL_BIN), "switch", required, "--yes"],
-            timeout=timeout,
-        )
-        if rc != 0 and rc != 124:
-            # If the switch failed only because a small amount of VRAM is held
-            # by an approved parkable/stoppable holder, use the existing engine
-            # switcher's --free-vram path (it parks/stops the holder and restarts
-            # it after loading). Never use it for large/unknown shortfalls.
-            check_rc, check_out, _ = _run(
-                [str(paths.LOCAL_MODEL_BIN), "freevram", "check", required, "--json"],
-                timeout=15,
-            )
-            covers = False
-            shortfall = None
-            if check_rc == 0:
-                try:
-                    chk = json.loads(check_out)
-                    covers = bool(chk.get("covers"))
-                    shortfall = chk.get("shortfall")
-                    coverable = chk.get("coverable") or []
-                except Exception:
-                    covers = False
-                    shortfall = None
-                    coverable = []
-                if covers and isinstance(shortfall, (int, float)) and 0 <= shortfall <= 512:
-                    rc, out, err = _run(
-                        [str(paths.LOCAL_MODEL_BIN), "switch", required, "--yes", "--free-vram"],
-                        timeout=timeout,
-                    )
-                    used_free_vram = rc == 0
-                    if used_free_vram:
-                        append_metric(
-                            run_dir,
-                            {
-                                "event": "model_switch_free_vram",
-                                "role": role,
-                                "to": required,
-                                "shortfall_mib": shortfall,
-                                "coverable": [c.get("name") for c in coverable if isinstance(c, dict)],
-                            },
-                        )
-        duration = round(time.monotonic() - started, 2)
-        switched = True
-        if rc != 0:
+    brief_before = _capacity_brief(cap_before)
+
+    # Managed handoff / legacy path, delegated to handoff.py so the switch
+    # machinery, probe, persisted state and restore live in one place.
+    from . import handoff  # local import: handoff imports resources
+
+    if run_meta is None:
+        run_meta = read_json(run_dir / "run.json", {}) or {}
+    res = handoff.prepare(run_dir, run_meta, role, timeout_s=timeout)
+    cap_after = local_model_capacity() or {}
+    brief_after = _capacity_brief(cap_after)
+    if res.get("ok"):
+        res.setdefault("before", brief_before)
+        res.setdefault("after", brief_after)
+        if not res.get("switched"):
             append_metric(
                 run_dir,
                 {
-                    "event": "model_switch_failed",
+                    "event": "resource_ready",
                     "role": role,
-                    "to": required,
-                    "duration_s": duration,
-                    "error": "timeout" if rc == 124 else "switch_failed",
+                    "model_id": required,
+                    "route": cfg.get("route"),
+                    "reused": True,
+                    "before": brief_before,
+                    "after": brief_after,
                 },
             )
-            return {"ok": False, "error": "switch_timeout" if rc == 124 else "switch_failed"}
-        write_owned({"id": required, "run_id": run_id, "loaded_at": now_iso()})
-        ids_after = resident_ids()
-        if required not in ids_after:
-            return {"ok": False, "error": "resident_mismatch", "residents": ids_after}
-
-    cap_after = local_model_capacity() or {}
-    brief_before = _capacity_brief(cap_before)
-    brief_after = _capacity_brief(cap_after)
-    event = {
-        "event": "model_switch" if switched else "resource_ready",
-        "role": role,
-        "model_id": required,
-        "route": cfg.get("route"),
-        "duration_s": duration,
-        "before": brief_before,
-        "after": brief_after,
-    }
-    append_metric(run_dir, event)
-    return {
-        "ok": True,
-        "role": role,
-        "registry_id": required,
-        "route": cfg.get("route"),
-        "switched": switched,
-        "used_free_vram": used_free_vram,
-        "duration_s": duration,
-        "before": brief_before,
-        "after": brief_after,
-    }
+        return res
+    error = str(res.get("error") or "")
+    if error == "resident_occupied":
+        append_metric(
+            run_dir,
+            {"event": "resource_blocked", "role": role, "reason": "resident_occupied", "residents": res.get("residents") or []},
+        )
+    return res
 
 
 def acquire_lease(request_id: str, model_id: str, deadline_s: int = 300) -> dict:

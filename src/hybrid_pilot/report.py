@@ -62,62 +62,67 @@ def _forbidden_code(text: str) -> str | None:
     return None
 
 
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ReportError("duplicate_field")
+    return obj
+
+
 def extract_json_object(raw_text: str) -> Any:
     if not isinstance(raw_text, str):
         raise ReportError("malformed_not_text")
     text = raw_text.strip()
     if not text:
         raise ReportError("empty_report")
+    if len(text) > 60000:
+        raise ReportError("report_oversize")
     if text.startswith("```"):
-        # accept exactly one fenced block containing only JSON
         lines = text.splitlines()
-        if len(lines) < 3 or not lines[0].startswith("```") or lines[-1].strip() != "```":
-            raise ReportError("malformed_fence")
-        text = "\n".join(lines[1:-1]).strip()
+        if len(lines) >= 3 and lines[0].startswith("```") and lines[-1].strip() == "```":
+            text = "\n".join(lines[1:-1]).strip()
+    # Never recover a nested object from a truncated or conflicting report.
+    start = text.find("{")
+    if start < 0 or re.search(r'[\[\]}]', text[:start]):
+        raise ReportError("malformed_json")
     try:
-        obj = json.loads(text)
-    except Exception:
-        # Accept a final JSON object preceded by short worker prose, but require
-        # the object to end the message (no uncontrolled text after it) and be
-        # a single object candidate.
-        decoder = json.JSONDecoder()
-        candidates = []
-        idx = text.find("{")
-        while idx != -1:
-            try:
-                candidate, end = decoder.raw_decode(text, idx)
-            except Exception:
-                idx = text.find("{", idx + 1)
-                continue
-            if isinstance(candidate, dict) and not text[end:].strip():
-                candidates.append(candidate)
-                break
-            idx = text.find("{", idx + 1)
-        if len(candidates) != 1:
-            raise ReportError("malformed_json") from None
-        obj = candidates[0]
-        if not isinstance(obj, dict):
-            raise ReportError("report_not_object")
-        return obj
+        obj, end = json.JSONDecoder(object_pairs_hook=_unique_fields).raw_decode(text, start)
+    except ReportError:
+        raise
+    except (ValueError, RecursionError):
+        raise ReportError("malformed_json") from None
+    if re.search(r'[\[\]{}]', text[end:]):
+        raise ReportError("ambiguous_report")
     if not isinstance(obj, dict):
         raise ReportError("report_not_object")
     return obj
 
 
-def _check_text_field(value: Any, field: str, max_len: int) -> str:
+def _check_text_field(
+    value: Any, field: str, max_len: int, *,
+    clamp: bool = False,
+    normalizations: list[str] | None = None,
+) -> str:
     if not isinstance(value, str):
         raise ReportError(f"invalid_{field}")
     s = value.strip()
-    if not s or len(s) > max_len:
+    if not s or len(s) > 20000:
         raise ReportError(f"invalid_{field}")
     if "\x00" in s or any(pat.search(s) for pat in _SECRET_PATTERNS):
         raise ReportError(f"forbidden_{field}:secret_like_content")
+    if len(s) > max_len:
+        if not clamp:
+            raise ReportError(f"invalid_{field}")
+        cut = s[:max_len].rstrip()
+        if " " in cut[max_len // 2:]:
+            cut = cut[:cut.rfind(" ")].rstrip()
+        s = cut or s[:max_len]
+        if normalizations is not None:
+            normalizations.append(field + "_truncated")
     # Redact absolute private/container paths instead of rejecting an otherwise
     # valid bounded report; no raw local path is passed to cloud.
     s = _redact_paths(s).strip()
-    if not s:
-        raise ReportError(f"invalid_{field}")
-    if len(s) > max_len:
+    if not s or len(s) > max_len:
         raise ReportError(f"invalid_{field}")
     return s
 
@@ -156,10 +161,9 @@ def validate_report(
     """
     max_chars = EXCEPTION_MAX_CHARS if task.get("report_exception") else DEFAULT_MAX_CHARS
     errors: list[str] = []
+    normalizations: list[str] = []
     if not isinstance(raw_text, str) or not raw_text.strip():
         return {"ok": False, "errors": ["empty_report"]}
-    if len(raw_text) > max_chars:
-        return {"ok": False, "errors": ["report_oversize"]}
     try:
         obj = extract_json_object(raw_text)
     except ReportError as exc:
@@ -174,11 +178,14 @@ def validate_report(
 
     if obj.get("task_id") != task["id"]:
         return {"ok": False, "errors": ["task_id_mismatch"]}
-    if obj.get("status") not in ALLOWED_STATUS:
+    if not isinstance(obj.get("status"), str) or obj["status"] not in ALLOWED_STATUS:
         return {"ok": False, "errors": ["invalid_status"]}
 
+    raw_summary = obj.get("summary")
+    if isinstance(raw_summary, str) and len(raw_summary.strip()) > max_chars:
+        return {"ok": False, "errors": ["report_oversize"]}
     try:
-        summary = _check_text_field(obj.get("summary"), "summary", max_chars)
+        summary = _check_text_field(raw_summary, "summary", max_chars)
     except ReportError as exc:
         return {"ok": False, "errors": [exc.code]}
 
@@ -208,7 +215,7 @@ def validate_report(
         bad = _forbidden_code(name)
         if bad:
             return {"ok": False, "errors": [f"forbidden_check_name:{bad}"]}
-        if result not in ALLOWED_CHECK_RESULTS:
+        if not isinstance(result, str) or result not in ALLOWED_CHECK_RESULTS:
             return {"ok": False, "errors": ["invalid_check_result"]}
         if evidence not in (None, ""):
             if not isinstance(evidence, str) or evidence not in known_artifacts:
@@ -223,7 +230,10 @@ def validate_report(
     blockers: list[str] = []
     for item in blockers_raw:
         try:
-            blockers.append(_check_text_field(item, "blocker", 300))
+            blockers.append(
+                _check_text_field(item, "blocker", 300, clamp=True,
+                                  normalizations=normalizations)
+            )
         except ReportError as exc:
             return {"ok": False, "errors": [exc.code]}
 
@@ -237,25 +247,42 @@ def validate_report(
     refs_raw = obj.get("artifact_refs")
     if not isinstance(refs_raw, list) or len(refs_raw) > 20 or any(not isinstance(x, str) for x in refs_raw):
         return {"ok": False, "errors": ["invalid_artifact_refs"]}
+    # Workers often report the workspace files they wrote in artifact_refs
+    # instead of changed_paths. Accept those only when they are safe relative
+    # paths that exist inside the target; controller artifact refs still pass
+    # through unchanged. Unknown opaque refs stay rejected.
+    refs: list[str] = []
     for ref in refs_raw:
-        if ref not in known_artifacts:
+        if ref in known_artifacts:
+            refs.append(ref)
+            continue
+        try:
+            rel = _validate_relative_path(ref, target_root)
+        except ReportError:
             return {"ok": False, "errors": ["unknown_artifact_ref"]}
+        if not (Path(target_root) / rel).exists():
+            return {"ok": False, "errors": ["unknown_artifact_ref"]}
+        refs.append(rel)
 
     if obj.get("status") in {"blocked", "failed"} and not (blockers or decision):
         return {"ok": False, "errors": ["missing_blocker_reason"]}
 
     if errors:
         return {"ok": False, "errors": errors}
-    return {
-        "ok": True,
-        "report": {
-            "task_id": task["id"],
-            "status": obj["status"],
-            "summary": summary,
-            "changed_paths": changed_paths,
-            "checks": checks,
-            "blockers": blockers,
-            "decision_required": decision,
-            "artifact_refs": refs_raw,
-        },
+    report = {
+        "task_id": task["id"],
+        "status": obj["status"],
+        "summary": summary,
+        "changed_paths": changed_paths,
+        "checks": checks,
+        "blockers": blockers,
+        "decision_required": decision,
+        "artifact_refs": refs,
     }
+    compact = json.dumps(report, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    if len(compact) > max_chars:
+        return {"ok": False, "errors": ["report_oversize"]}
+    result = {"ok": True, "report": report}
+    if normalizations:
+        result["normalizations"] = normalizations
+    return result

@@ -21,7 +21,7 @@ TOOLS = [
             "properties": {
                 "goal": {"type": "string", "minLength": 1, "maxLength": 1200},
                 "acceptance": {"type": "string", "minLength": 1, "maxLength": 1200},
-                "role": {"type": "string", "enum": ["qwen4-worker", "deepseek-reviewer"]},
+                "role": {"type": "string", "enum": ["qwen4-worker", "deepseek-reviewer", "nemochonk-reviewer"]},
                 "kind": {"type": "string", "enum": ["work", "review"]},
                 "commands": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 500}},
                 "dependencies": {"type": "array", "maxItems": 5, "items": {"type": "string"}}

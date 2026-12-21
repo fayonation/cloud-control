@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from hybrid_pilot import budget, controller, ledger as ledger_mod, opencode_runtime, paths, report, resources, telemetry
+from hybrid_pilot import budget, controller, handoff, ledger as ledger_mod, opencode_runtime, paths, report, resources, telemetry
 
 import tempfile
 TMP_BASE = Path(
@@ -90,6 +90,30 @@ class ReportValidatorTests(unittest.TestCase):
         self.assertIn("missing_field:summary", report.validate_report(json.dumps(d), self.task, self.ledger, self.target)["errors"])
         d = json.loads(self.good()); d["extra"] = 1
         self.assertIn("unexpected_field", report.validate_report(json.dumps(d), self.task, self.ledger, self.target)["errors"])
+
+    def test_pretty_formatted_report_fits_by_sanitized_content(self):
+        payload = json.loads(self.good(changed_paths=[f"{'f' * 36}-{n}.txt" for n in range(28)]))
+        raw = json.dumps(payload, indent=16)
+        self.assertGreater(len(raw), report.DEFAULT_MAX_CHARS)
+        compact = json.dumps(payload, separators=(",", ":"))
+        self.assertLess(len(compact), report.DEFAULT_MAX_CHARS)
+        res = report.validate_report(raw, self.task, self.ledger, self.target)
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn("normalizations", res)
+
+    def test_prose_and_fence_around_object_are_tolerated(self):
+        text = "Here is my final report:\n```json\n" + self.good() + "\n```\nDone."
+        self.assertTrue(report.validate_report(text, self.task, self.ledger, self.target)["ok"])
+
+    def test_overlong_blocker_is_clamped_not_retried(self):
+        blocker = ("token not attested; the session is not idle; " * 14).strip()
+        raw = self.good(status="blocked", blockers=[blocker])
+        res = report.validate_report(raw, self.task, self.ledger, self.target)
+        self.assertTrue(res["ok"], res)
+        self.assertLessEqual(len(res["report"]["blockers"][0]), 300)
+        self.assertGreater(len(res["report"]["blockers"][0]), 200)
+        self.assertFalse(res["report"]["blockers"][0].endswith(" "))
+        self.assertIn("blocker_truncated", res["normalizations"])
 
     def test_oversize(self):
         raw = self.good(summary="x" * 2300 + " " + self.good())
@@ -197,9 +221,11 @@ class ResourceTests(TempEnvMixin, unittest.TestCase):
     def test_switch_from_empty_and_match(self):
         run_dir, meta = controller.create_run(self.target, "test")
         cap = {"gpu": {"free_mib": 14000}, "ram": {"available_mib": 50000}, "admission": {}, "residents": []}
-        with mock.patch.object(resources, "local_model_capacity", return_value=cap), \
+        probe_ok = {"ok": True, "probe": "inference", "model": "qwen4-35b-a3b-nvfp4-basalt-ram"}
+        with mock.patch.object(resources, "local_model_capacity", side_effect=[cap,cap,cap,dict(cap,residents=[dict(id="qwen4-35b-a3b-nvfp4-basalt-ram",health=True,state="active")]),cap]), \
              mock.patch.object(resources, "admission_status", return_value={"paused": False, "active_slots": 0, "queue": 0}), \
              mock.patch.object(resources, "resident_ids", side_effect=[[], ["qwen4-35b-a3b-nvfp4-basalt-ram"]]), \
+             mock.patch.object(handoff, "probe_model", return_value=probe_ok), \
              mock.patch.object(resources, "write_owned") as wo, \
              mock.patch.object(resources, "_run", return_value=(0, "ok", "")) as run:
             res = resources.ensure_role_ready(run_dir, meta["run_id"], "qwen4-worker")
@@ -210,6 +236,7 @@ class ResourceTests(TempEnvMixin, unittest.TestCase):
         with mock.patch.object(resources, "local_model_capacity", return_value=cap), \
              mock.patch.object(resources, "admission_status", return_value={"paused": False, "active_slots": 0, "queue": 0}), \
              mock.patch.object(resources, "resident_ids", return_value=["qwen4-35b-a3b-nvfp4-basalt-ram"]), \
+             mock.patch.object(handoff, "probe_model", return_value=probe_ok), \
              mock.patch.object(resources, "_run") as run:
             res2 = resources.ensure_role_ready(run_dir, meta["run_id"], "qwen4-worker")
         self.assertTrue(res2["ok"])

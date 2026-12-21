@@ -82,14 +82,31 @@ HYBRID_GOAL
      call engine ports/registry directly. Local model loading/switching
      (including small approved VRAM reclamation through the engine switcher)
      is the controller's job, not the owner's.
+   - **Managed model handoff** (default on for `long_session`/`continuous_loop`
+     runs, owner-authorized 2026-12-20): if a foreign model is resident, the
+     controller pauses admission, waits (bounded) for it to drain, switches via
+     the engine switcher, verifies with a bounded real inference probe, then
+     resumes admission. It never force-stops an active chat and never
+     substitutes a different model. The previous resident is restored
+     (idle-only) when the run ends, is cancelled, times out or crashes; the
+     obligation is persisted in `runs/_state/model_handoff.json` and
+     `restore-model --recover-stale` cleans up after dead runs. Override with
+     `--allow-model-handoff` / `--no-model-handoff`.
    - The cloud orchestrator plans bounded tasks via the sanitized MCP tools
      (`status`, `add_task`, `delegate`, `check`, `close`), uses `dependencies`
      for staged work (e.g. review after implementation), and delegates to local
      Qwen4/DeepSeek.
-   - `run`/`resume` are supervised: the controller launches bounded cloud
-     segments until all tasks complete, only blocked/approval work remains, the
-     deadline/disk/budget cap is hit, STOP is requested, or two no-progress
-     segments occur. It writes `heartbeat.json`, sanitized `logs/journal.jsonl`
+   - `run`/`resume` are supervised: short runs launch bounded cloud segments
+     until all tasks complete; `long_session` runs have `continuous_loop` and
+     keep launching segments and replenishing the task queue until the deadline,
+     budget/disk cap, STOP, or two no-progress segments. Routine recoverable
+     worker/report failures (`report_invalid`, timeout, worker failure,
+     acceptance failure, local unavailable) auto-retry with corrective feedback
+     in long-session runs (bounded attempts); when exhausted, that task is
+     marked `blocked` and the orchestrator plans the next work instead of
+     pausing the whole run for the owner. Genuine approval gates (budget caps,
+     disk safety, forbidden/secret reports, STOP) still pause with
+     `needs_approval`. It writes `heartbeat.json`, sanitized `logs/journal.jsonl`
      and bounded workspace checkpoints, and preserves the deadline across
      `resume` without replaying completed tasks. A `supervisor.lock` prevents
      duplicate supervisors. Use the harness's managed background execution for
@@ -120,6 +137,9 @@ HYBRID_GOAL
 "$HB" resume --run-id <run-id> --prompt "Continue queued/review tasks only."
 "$HB" report --run-id <run-id>
 "$HB" export --run-id <run-id>            # review-only export/<patch.diff,new-files,manifest.json,report.md>
+"$HB" preflight --target <dir> [--prompt "..."] [--run-id <id>] [--json]   # standalone readiness check
+"$HB" watchdog --run-id <id> --one-shot   # manual watchdog check
+"$HB" restore-model [--recover-stale]     # restore the owner's original resident after a handoff
 ```
 
 - `resume` uses the local ledger checkpoint, requeues interrupted `running`
@@ -132,8 +152,70 @@ HYBRID_GOAL
   safely (with PAUSE when approval is needed). Report the exact state; do not
   raise caps, edit budgets, enable fallbacks or bypass STOP/PAUSE.
 
+## Preflight, watchdog, alerts and rendering policy (2026-12-20 repair)
+
+Added after the failed run `hy-20261220-134718-baa985` (400/400 cloud
+attempts, 0 completed tasks, one `resident_occupied` infra blocker retried per
+task, renders budget `0`, no owner warning). All of it is deterministic,
+consumes zero cloud attempts and is covered by `tests/test_infra_repair.py`.
+
+- **Deterministic preflight** (`preflight.py`, `bin/hybrid preflight`): checks
+  launcher, parent capability, workspace isolation, roles/routes, gateway,
+  admission gate, resource fit, model-switch feasibility, services (key,
+  guard, bwrap), managed render route, outputs, job/profile compatibility,
+  alert channels and budget limits. States are PASS / RECOVERABLE / BLOCKED.
+  `run` executes it before the first cloud segment (also on `resume`); BLOCKED
+  finalizes the run as `needs_approval` with a critical owner alert and zero
+  attempts spent. Authorized recovery (stale handoff restore, managed engine
+  start) runs before anything is declared a blocker. Standalone use:
+  `"$HB" preflight --target <dir> --prompt "..." [--json]`.
+- **Independent watchdog** (`watchdog_daemon.py`): a separate pilot-owned
+  process started by the supervisor (disable with `--no-watchdog`). It only
+  reads run files and alerts on: stale heartbeat (>180 s), zero productive
+  work in the configured window (`zero_progress_alert_s`, default 900 s for
+  `long_session`), open/exhausted infra blockers, budget-limit conditions and
+  deadline overrun. It exits on terminal status, STOP or max runtime. Manual
+  check: `"$HB" watchdog --run-id <id> --one-shot`.
+- **Owner alerts** (`alerts.py`): every critical condition fans out to
+  `runs/<id>/alerts.jsonl`, the journal, run warnings, a desktop notification
+  and — when the activating conversation is recorded (`notify_session` in
+  `run.json`, captured from the harness session env at launch) — a bounded
+  message to the originating chat. Same (condition, fingerprint) inside the
+  cooldown window is deduplicated, so supervisor and watchdog never double-
+  notify. The activating agent must keep the run ID and session id it prints.
+- **Circuit breakers** (`breaker.py`): infra failures are fingerprinted
+  (class/role/model), deduplicated globally, and after the dedup threshold
+  open a global blocker: further dispatches return `infra_blocked` without
+  burning cloud attempts, task planning pauses, and bounded recovery cycles
+  with backoff run automatically. Verified recovery requeues blocked tasks and
+  resumes planning; exhaustion escalates to a critical owner alert instead of
+  infinite retry.
+- **Productive-progress supervision**: the no-progress guard now counts
+  productive metrics only (completed tasks, validated reports, evidence refs,
+  local GPU seconds, renders) — task churn (created/blocked/failed) no longer
+  resets it. A long window with zero productive work pauses the run as
+  `zero_productive_work` with an owner alert instead of planning more tasks.
+- **Rendering policy** (`rendering.py`, `config/budget.json`): cap semantics
+  are explicit — `0` = disabled (any use trips the limit), `N>0` = bounded,
+  `null`/`"unmetered"` = measured but never a limit (unknown values fail
+  closed to disabled). Cloud caps are always hard bounds. `long_session`
+  renders are unmetered (local renders are not rationed like cloud spend);
+  `setup_smoke`/`first_trial` keep renders disabled. Rendering jobs get
+  read-only access to the managed `visual-ai-control` route inside the worker
+  sandbox (never a hand-rolled pipeline); validated reports meter video
+  outputs. `ai-video` still fails closed without an approved local default.
+
 ## Rules and boundaries
 
+- **Never move the current (or any parent/child) session into the lab repo.**
+  `opencode.session.move` or an API move into `projects/hybrid-agent-lab` applies
+  the lab's `.opencode` config to that session; a restrictive config can brick it
+  (2026-12-20 incident: 52 sessions lost all tools). Operate the lab exclusively
+  through `bin/hybrid` from the session's current directory, using absolute
+  `--target` paths or a dedicated task workspace. If a session was moved and lost
+  tools: diagnose with `python3 ~/.agents/scripts/opencode_capability_check.py
+  <dir>`, then move it back with `opencode api POST /api/session/<id>/move -d
+  '{"directory":"<abs-path>"}'` (bare form; auto-auth).
 - Do not edit global OpenCode/Pi/DSH config or the lab's `.opencode` files when
   using the lab; the launcher already builds a per-run scoped config.
 - Do not touch Night Shift Lab, production Immich/n8n, user projects outside
@@ -152,7 +234,10 @@ HYBRID_GOAL
   quality approval, report that limitation rather than passing it.
 - Do not ask the owner to select/load local models or to free GPU memory. If
   VRAM is blocked, the controller retries through the existing engine switcher
-  (including small approved `--free-vram` parking); only report a blocker if
-  that still fails.
+  (including small approved `--free-vram` parking) and, for authorized
+  continuous-loop runs, the managed handoff (pause admission → drain → switch
+  → probe → restore idle-only). Never force-stop an occupied model or
+  substitute a different one; only report a blocker if the managed path
+  still fails.
 - If the lab folder or launcher is missing, report the missing integration and
   stop; do not invent results.

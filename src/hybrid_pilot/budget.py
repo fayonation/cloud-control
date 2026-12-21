@@ -65,6 +65,26 @@ def _parse_iso(value: str | None) -> float | None:
         return None
 
 
+def cap_semantics(value) -> str:
+    """Explicit semantics for a numeric cap value.
+
+    - ``0`` → ``disabled``: the capability is off; any use trips the limit.
+    - ``N > 0`` → ``bounded``: warn at warn_fraction, limit at N.
+    - ``None`` or ``"unmetered"`` → ``unmetered``: authorized local
+      rendering/inference — measured and reported, never a limit.
+
+    Unknown values fail closed (``disabled``), consistent with the lab's
+    fail-closed policy. Cloud caps never accept ``unmetered``.
+    """
+    if isinstance(value, str):
+        return "unmetered" if value.strip().lower() == "unmetered" else "disabled"
+    if value is None:
+        return "unmetered"
+    if isinstance(value, (int, float)):
+        return "disabled" if value <= 0 else "bounded"
+    return "unmetered"
+
+
 def deadline_from_meta(run_meta: dict) -> float | None:
     """Effective wall deadline (epoch seconds) from persisted run metadata."""
     direct = _parse_iso(run_meta.get("deadline_at"))
@@ -114,12 +134,24 @@ def assess(run_dir: Path, run_meta: dict, ledger: dict | None = None, write_paus
     warn_fraction = float(caps.get("warn_fraction", 0.7))
     for name, item in checks.items():
         used, cap = item["used"], item["cap"]
-        if cap is None or used is None:
+        semantics = cap_semantics(cap)
+        item["semantics"] = semantics
+        if used is None:
             continue
-        if isinstance(cap, (int, float)) and cap >= 0:
-            if used >= cap and cap > 0 or (cap == 0 and used > 0):
+        if semantics == "unmetered":
+            # Authorized local capability: measured and reported, never a limit.
+            item["status"] = "unmetered"
+            continue
+        if semantics == "disabled":
+            # Capability is off: any use trips the limit.
+            if used > 0:
                 limit_reasons.append(name)
-            elif cap > 0 and used >= cap * warn_fraction:
+            continue
+        # Bounded.
+        if isinstance(cap, (int, float)) and cap > 0:
+            if used >= cap:
+                limit_reasons.append(name)
+            elif used >= cap * warn_fraction:
                 warn_reasons.append(name)
     result = {
         "checks": checks,

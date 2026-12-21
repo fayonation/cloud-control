@@ -10,13 +10,29 @@
     "todo": false,
     "subagent_depth": 1
   },
-  "permissions": [
-    {
-      "action": "*",
-      "resource": "*",
-      "effect": "deny"
+  "permissions": [],
+  "agents": {
+    "hybrid-mimo": {
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "hybrid_status", "resource": "*", "effect": "allow" },
+        { "action": "hybrid_add_task", "resource": "*", "effect": "allow" },
+        { "action": "hybrid_delegate", "resource": "*", "effect": "allow" },
+        { "action": "hybrid_check", "resource": "*", "effect": "allow" },
+        { "action": "hybrid_close", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "hybrid-hy4": {
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "hybrid_status", "resource": "*", "effect": "allow" },
+        { "action": "hybrid_add_task", "resource": "*", "effect": "allow" },
+        { "action": "hybrid_delegate", "resource": "*", "effect": "allow" },
+        { "action": "hybrid_check", "resource": "*", "effect": "allow" },
+        { "action": "hybrid_close", "resource": "*", "effect": "allow" }
+      ]
     }
-  ],
+  },
   "providers": {
     "bifrost-local": {
       "name": "Bifrost local (workstation models)",

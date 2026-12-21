@@ -29,6 +29,10 @@ class TempEnvMixin:
         self.runs.mkdir()
         self._orig_runs = paths.RUNS_DIR
         paths.RUNS_DIR = self.runs
+        # A simulated segment must never touch workstation admission or engines.
+        self.enterContext(mock.patch.object(controller.preflight,"run_preflight",
+                                           return_value={"state":"PASS","run_ready":True}))
+        self.enterContext(mock.patch.object(controller,"_start_watchdog",return_value=False))
 
     def tearDown(self):
         paths.RUNS_DIR = self._orig_runs
@@ -143,7 +147,9 @@ class DeadlineAndProfileTests(TempEnvMixin, unittest.TestCase):
         self.assertEqual(long["wall_seconds"], 28800)
         self.assertEqual(long["cloud_attempts"], 400)
         self.assertEqual(long["local_gpu_seconds"], 7200)
-        self.assertEqual(long["max_tasks"], 24)
+        self.assertEqual(long["max_tasks"], 96)
+        self.assertEqual(long["max_cloud_segments"], 144)
+        self.assertTrue(long["continuous_loop"])
         self.assertEqual(long["run_disk_mb"], 2048)
 
     def test_cli_dry_run_hours_profiles_and_bounds(self):
@@ -156,6 +162,11 @@ class DeadlineAndProfileTests(TempEnvMixin, unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr)
         self.assertIn("Budget profile: long_session", cp.stdout)
         self.assertIn("Hours: 8", cp.stdout)
+        self.assertIn("local_gpu_seconds<=28800", cp.stdout)
+        cp = subprocess.run([bin_path, "run", "--target", str(self.target), "--hours", "9", "--dry-run"], capture_output=True, text=True, timeout=20)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertIn("local_gpu_seconds<=32400", cp.stdout)
+        self.assertIn("cloud_attempts<=400", cp.stdout)
         cp = subprocess.run(
             [bin_path, "run", "--target", str(self.target), "--budget-profile", "long_session", "--hours", "12", "--dry-run"],
             capture_output=True, text=True, timeout=20,
@@ -474,6 +485,157 @@ class InspectionTests(TempEnvMixin, unittest.TestCase):
         self.assertTrue(exp["ok"])
         self.assertEqual(exp["modified"], ["a.txt"])
         self.assertTrue((run_dir / "export" / "manifest.json").is_file())
+
+
+class ContinuousLongSessionTests(TempEnvMixin, unittest.TestCase):
+    def _report(self, task_id="T-001", artifact_refs=None):
+        return {
+            "task_id": task_id,
+            "status": "review",
+            "summary": "Created requested file.",
+            "changed_paths": ["answer.txt"],
+            "checks": [],
+            "blockers": [],
+            "decision_required": None,
+            "artifact_refs": artifact_refs if artifact_refs is not None else [],
+        }
+
+    def _fake_result(self, obj, duration=0.1):
+        return {
+            "ok": True,
+            "timed_out": False,
+            "exit_code": 0,
+            "sandbox": "bwrap",
+            "duration_s": duration,
+            "text": json.dumps(obj),
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15, "usage_status": "estimated"},
+            "session_ids": ["ses_test"],
+        }
+
+    def test_report_accepts_existing_workspace_artifact_ref_only(self):
+        specs = [{"id": "T-001", "goal": "Create answer.txt with 42", "acceptance": "answer exists", "commands": ["test -f answer.txt"], "role": "qwen4-worker"}]
+        run_dir, meta = controller.create_run(self.target, "x", caps=budget.load_profile("long_session"), task_specs=specs)
+
+        def worker(run_dir, meta, task):
+            (self.target / "answer.txt").write_text("42\n")
+            return self._fake_result(self._report(artifact_refs=["answer.txt"]))
+
+        with self._patch_resources(), mock.patch.object(controller, "run_worker", worker):
+            res = controller.delegate_task(run_dir, "T-001")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["report"]["artifact_refs"], ["answer.txt"])
+        self.assertEqual(controller.check_task(run_dir, "T-001")["check"], "pass")
+
+        # Missing workspace path is still a report validation error.
+        specs2 = [{"id": "T-001", "goal": "Create answer.txt with 42", "acceptance": "answer exists", "commands": ["test -f answer.txt"], "role": "qwen4-worker"}]
+        run_dir2, _ = controller.create_run(self.target, "x", caps=budget.load_profile("long_session"), task_specs=specs2)
+
+        def worker2(run_dir, meta, task):
+            (self.target / "answer.txt").write_text("42\n")
+            return self._fake_result(self._report(artifact_refs=["night-shift/missing.md"]))
+
+        with self._patch_resources(), mock.patch.object(controller, "run_worker", worker2):
+            res2 = controller.delegate_task(run_dir2, "T-001")
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["reason"], "unknown_artifact_ref")
+        self.assertEqual(res2["state"], "failed")  # auto-retryable, not needs_approval
+
+    def test_continuous_loop_auto_retries_report_failure_with_feedback(self):
+        caps = budget.load_profile("long_session")
+        caps["wall_seconds"] = 3600
+        specs = [{"id": "T-001", "goal": "Create answer.txt with 42", "acceptance": "answer exists", "commands": ["test -f answer.txt"], "role": "qwen4-worker"}]
+        run_dir, meta = controller.create_run(self.target, "x", caps=caps, task_specs=specs)
+        seen = []
+
+        def worker(run_dir, meta, task):
+            seen.append(dict(task))
+            (self.target / "answer.txt").write_text("42\n")
+            if len(seen) < 3:
+                return self._fake_result(self._report(task_id="WRONG"))
+            return self._fake_result(self._report())
+
+        with self._patch_resources(), mock.patch.object(controller, "run_worker", worker):
+            r1 = controller.delegate_task(run_dir, "T-001")
+            self.assertEqual(r1["state"], "failed")
+            self.assertFalse(r1.get("error") == "approval_required")
+            r2 = controller.delegate_task(run_dir, "T-001")
+            self.assertEqual(r2["state"], "failed")
+            self.assertEqual(seen[1].get("last_report_errors"), ["task_id_mismatch"])
+            r3 = controller.delegate_task(run_dir, "T-001")
+        self.assertTrue(r3["ok"], r3)
+        self.assertEqual(r3["state"], "review")
+        self.assertEqual(seen[2].get("last_report_errors"), ["task_id_mismatch"])
+        self.assertIsNone(controller.LedgerStore(run_dir).read()["tasks"]["T-001"].get("last_report_errors"))
+
+    def test_admission_busy_returns_task_to_queue_without_failure(self):
+        caps = budget.load_profile("long_session")
+        specs = [{"id": "T-001", "goal": "x", "acceptance": "y", "commands": ["true"], "role": "qwen4-worker"}]
+        run_dir, _ = controller.create_run(self.target, "x", caps=caps, task_specs=specs)
+        with mock.patch.object(resources, "ensure_role_ready", return_value={"ok": False, "error": "admission_busy"}), \
+             mock.patch.object(controller, "run_worker") as rw:
+            r = controller.delegate_task(run_dir, "T-001")
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "admission_queued")
+        self.assertEqual(r["state"], "queued")
+        rw.assert_not_called()
+        task = controller.LedgerStore(run_dir).read()["tasks"]["T-001"]
+        self.assertEqual(task["state"], "queued")
+        self.assertEqual(task["attempts"], 0)
+        self.assertEqual(task["failure_counts"], {})
+
+    def test_continuous_loop_blocks_exhausted_task_instead_of_needing_owner(self):
+        caps = budget.load_profile("long_session")
+        specs = [{"id": "T-001", "goal": "x", "acceptance": "y", "commands": ["true"], "role": "qwen4-worker"}]
+        run_dir, _ = controller.create_run(self.target, "x", caps=caps, task_specs=specs)
+
+        def bad_worker(run_dir, meta, task):
+            (self.target / "answer.txt").write_text("42\n")
+            return self._fake_result(self._report(task_id="WRONG"))
+
+        with self._patch_resources(), mock.patch.object(controller, "run_worker", bad_worker):
+            states = [controller.delegate_task(run_dir, "T-001")["state"] for _ in range(4)]
+            fifth = controller.delegate_task(run_dir, "T-001")
+        self.assertEqual(states, ["failed", "failed", "failed", "blocked"])
+        self.assertEqual(fifth["error"], "task_blocked")
+
+    def test_continuous_loop_supervisor_replenishes_after_all_tasks_complete(self):
+        caps = budget.load_profile("long_session")
+        caps.update({"wall_seconds": 3600, "hours": 1, "max_tasks": 2})
+        specs = [{"id": "T-001", "goal": "Create answer.txt with 42", "acceptance": "answer exists", "commands": ["test -f answer.txt"], "role": "qwen4-worker"}]
+        run_dir, meta = controller.create_run(self.target, "Original loop", caps=caps, task_specs=specs)
+        prompts = []
+
+        def segment(prompt_text):
+            prompts.append(prompt_text)
+            ledger = controller.LedgerStore(run_dir).read()
+            if len(prompts) == 2 and "T-002" not in ledger["tasks"]:
+                r = controller.add_task_from_cloud(run_dir, {
+                    "goal": "Create second.txt",
+                    "acceptance": "second.txt exists",
+                    "role": "qwen4-worker",
+                    "commands": ["test -f second.txt"],
+                })
+                self.assertTrue(r["ok"], r)
+            ledger = controller.LedgerStore(run_dir).read()
+            for tid, task in ledger["tasks"].items():
+                if task["state"] == "queued":
+                    self.assertTrue(controller.delegate_task(run_dir, tid)["ok"])
+                    self.assertEqual(controller.check_task(run_dir, tid)["check"], "pass")
+                    self.assertTrue(controller.close_task(run_dir, tid)["ok"])
+            return {"status": "partial", "summary": {}, "wait": {}}
+
+        with self._patch_resources(), mock.patch.object(controller, "run_worker", self._fake_worker()):
+            result = controller.supervise_run(run_dir, "Original loop", segment_runner=segment)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["blocker"], "max_tasks_reached")
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Original loop", prompts[0])
+        self.assertIn("Long-session loop mode is active", prompts[0])
+        self.assertIn("Long-session loop mode is active", prompts[1])
+        ledger = controller.LedgerStore(run_dir).read()
+        self.assertEqual(ledger["tasks"]["T-001"]["state"], "completed")
+        self.assertEqual(ledger["tasks"]["T-002"]["state"], "completed")
 
 
 if __name__ == "__main__":

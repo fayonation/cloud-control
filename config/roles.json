@@ -1,60 +1,69 @@
 {
-  "schema": 1,
-  "note": "Role-to-model routing contract. No credentials. Local resident-bound IDs fail closed if the wrong local model is loaded. Default local Qwen4 is Basalt NVFP4; old Strata is fallback only.",
-  "cloud": {
-    "mimo": {
-      "agent": "hybrid-mimo",
-      "provider": "opencode-go",
-      "model": "mimo-v2.6-flash",
-      "route": "opencode-go/mimo-v2.6-flash",
-      "role": "primary_orchestrator",
-      "live_verified": false
-    },
-    "hy4": {
-      "agent": "hybrid-hy4",
-      "provider": "opencode-go",
-      "model": "hy4-flash",
-      "route": "opencode-go/hy4-flash",
-      "role": "selectable_primary_orchestrator",
-      "live_verified": false
-    },
-    "glm": {
-      "agent": "glm-escalation",
-      "provider": "opencode-go",
-      "model": "glm-5.3-flash",
-      "route": "opencode-go/glm-5.3-flash",
-      "role": "optional_escalation",
-      "live_verified": false,
-      "requires_approval": true
-    }
+ "schema": 1,
+ "note": "Role-to-model routing contract. No credentials. Local resident-bound IDs fail closed if the wrong local model is loaded. Default local Qwen4 is Basalt NVFP4; old Strata is fallback only.",
+ "cloud": {
+  "mimo": {
+   "agent": "hybrid-mimo",
+   "provider": "opencode-go",
+   "model": "mimo-v2.6-flash",
+   "route": "opencode-go/mimo-v2.6-flash",
+   "role": "primary_orchestrator",
+   "live_verified": false
   },
-  "local": {
-    "qwen4-worker": {
-      "agent": "qwen4-worker",
-      "provider": "bifrost-local",
-      "model": "bifrost--qwen4-35b-a3b-nvfp4-basalt-ram",
-      "route": "bifrost-local/bifrost--qwen4-35b-a3b-nvfp4-basalt-ram",
-      "registry_id": "qwen4-35b-a3b-nvfp4-basalt-ram",
-      "vram_mib": 14700,
-      "responsibility": "routine implementation, tests, concise reporting"
-    },
-    "deepseek-reviewer": {
-      "agent": "deepseek-reviewer",
-      "provider": "bifrost-local",
-      "model": "bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
-      "route": "bifrost-local/bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
-      "registry_id": "deepseek-v4.1-flash-1214-xolotl-fast",
-      "vram_mib": 13824,
-      "responsibility": "difficult architecture, complex debugging, independent technical review"
-    },
-    "visual-reviewer": {
-      "agent": "visual-reviewer",
-      "provider": "bifrost-local",
-      "model": "bifrost--qwen4-35b-a3b-nvfp4-basalt",
-      "route": "bifrost-local/bifrost--qwen4-35b-a3b-nvfp4-basalt",
-      "registry_id": "qwen4-35b-a3b-nvfp4-basalt",
-      "vram_mib": 14700,
-      "responsibility": "pixel-level image review via local positive-control path; balanced Basalt variant (vision shape verified); video temporal review not_verified"
-    }
+  "hy4": {
+   "agent": "hybrid-hy4",
+   "provider": "opencode-go",
+   "model": "hy4-flash",
+   "route": "opencode-go/hy4-flash",
+   "role": "selectable_primary_orchestrator",
+   "live_verified": false
+  },
+  "glm": {
+   "agent": "glm-escalation",
+   "provider": "opencode-go",
+   "model": "glm-5.3-flash",
+   "route": "opencode-go/glm-5.3-flash",
+   "role": "optional_escalation",
+   "live_verified": false,
+   "requires_approval": true
   }
+ },
+ "local": {
+  "qwen4-worker": {
+   "agent": "qwen4-worker",
+   "provider": "bifrost-local",
+   "model": "bifrost--qwen4-35b-a3b-nvfp4-basalt-ram",
+   "route": "bifrost-local/bifrost--qwen4-35b-a3b-nvfp4-basalt-ram",
+   "registry_id": "qwen4-35b-a3b-nvfp4-basalt-ram",
+   "vram_mib": 14700,
+   "responsibility": "routine implementation, tests, concise reporting"
+  },
+  "deepseek-reviewer": {
+   "agent": "deepseek-reviewer",
+   "provider": "bifrost-local",
+   "model": "bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
+   "route": "bifrost-local/bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
+   "registry_id": "deepseek-v4.1-flash-1214-xolotl-fast",
+   "vram_mib": 13824,
+   "responsibility": "difficult architecture, complex debugging, independent technical review"
+  },
+  "visual-reviewer": {
+   "agent": "visual-reviewer",
+   "provider": "bifrost-local",
+   "model": "bifrost--qwen4-35b-a3b-nvfp4-basalt",
+   "route": "bifrost-local/bifrost--qwen4-35b-a3b-nvfp4-basalt",
+   "registry_id": "qwen4-35b-a3b-nvfp4-basalt",
+   "vram_mib": 14700,
+   "responsibility": "pixel-level image review via local positive-control path; balanced Basalt variant (vision shape verified); video temporal review not_verified"
+  },
+  "nemochonk-reviewer": {
+   "agent": "nemochonk-reviewer",
+   "provider": "bifrost-local",
+   "model": "bifrost",
+   "route": "bifrost-local/bifrost",
+   "registry_id": "nemochonk-nano-95b-a7b-compact",
+   "vram_mib": 14874,
+   "responsibility": "short-context direct reviewer only: one bounded evidence packet plus at most one small contact sheet via gateway; never a long agentic coding worker (prompt prefill is slow on long contexts)"
+  }
+ }
 }
