@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from . import alerts, budget, controller, paths, preflight, rendering, resources, snapshot, visual, watchdog_daemon
+from . import alerts, budget, controller, media_gate, paths, preflight, rendering, resources, snapshot, visual, watchdog_daemon
 from .paths import CONFIG_DIR, OPENCODE_DIR, PILOT_ROOT, ensure_private_dir, read_json, resolve_run_dir
 
 
@@ -116,11 +116,18 @@ def cmd_run(args) -> int:
             print("Host access: approved host-level mode enabled for workers")
         return 0
     task_specs = None
+    media_contracts = None
     if args.task_file:
         try:
             task_specs = json.loads(Path(args.task_file).read_text(encoding="utf-8"))
         except Exception as exc:
             print(f"error: cannot read task file: {type(exc).__name__}", file=sys.stderr)
+            return 2
+    if args.media_contracts_file:
+        try:
+            media_contracts = json.loads(Path(args.media_contracts_file).read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"error: cannot read media contracts file: {type(exc).__name__}", file=sys.stderr)
             return 2
     notify_session = _resolve_notify_session(args.notify_session)
     try:
@@ -136,6 +143,7 @@ def cmd_run(args) -> int:
             allow_model_handoff=_resolve_handoff_flag(args, caps),
             watchdog_enabled=not args.no_watchdog,
             requires_rendering=args.requires_rendering,
+            media_contracts=media_contracts,
         )
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -268,6 +276,43 @@ def cmd_export(args) -> int:
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+
+def cmd_media_contract(args) -> int:
+    """Trusted supervisor command: pin a media contract and its inputs."""
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        res = media_gate.issue_contract(run_dir, args.task_id, spec)
+    except (Exception, SystemExit) as exc:
+        print(f"HOLD: {exc}", file=sys.stderr)
+        return 2
+    _print_json(res)
+    return 0
+
+
+def cmd_media_pin(args) -> int:
+    """Trusted supervisor command: validate and pin one independent review."""
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+        res = media_gate.issue_pin(run_dir, args.task_id)
+    except (Exception, SystemExit) as exc:
+        print(f"HOLD: {exc}", file=sys.stderr)
+        return 2
+    _print_json(res)
+    return 0
+
+
+def cmd_select_media(args) -> int:
+    """Trusted supervisor command: select one completed exact media artifact."""
+    try:
+        run_dir = resolve_run_dir(args.run_id)
+        res = media_gate.select_artifact(run_dir, args.task_id)
+    except (Exception, SystemExit) as exc:
+        print(f"HOLD: {exc}", file=sys.stderr)
+        return 2
+    _print_json(res)
+    return 0
 
 
 def cmd_approve(args) -> int:
@@ -457,6 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--prompt", default=None, help="instruction for the cloud orchestrator")
     r.add_argument("--orchestrator", choices=["mimo", "hy4"], default="mimo")
     r.add_argument("--task-file", default=None, help="operator-approved JSON task list")
+    r.add_argument("--media-contracts-file", default=None, help="operator-approved JSON mapping of task id to trusted media contract")
     r.add_argument("--budget-profile", default=None, help="budget profile (default first_trial; long_session when --hours is set)")
     r.add_argument("--hours", type=float, default=None, help="wall-clock hours budget (0 < H <= 24; long-session deadline)")
     r.add_argument("--host-access", action="store_true", help="approved host-level mode: expose Docker/Tailscale sockets to local workers and mount target at its real host path")
@@ -488,6 +534,22 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--task-id", required=True)
     ap.add_argument("--note", default="")
     ap.set_defaults(func=cmd_approve)
+
+    mc = sub.add_parser("media-contract", help="trusted supervisor: bind a media contract and input hashes to a queued task")
+    mc.add_argument("--run-id", required=True)
+    mc.add_argument("--task-id", required=True)
+    mc.add_argument("--spec", required=True, help="private JSON contract spec file")
+    mc.set_defaults(func=cmd_media_contract)
+
+    mp = sub.add_parser("media-pin", help="trusted supervisor: validate and pin one complete independent media review")
+    mp.add_argument("--run-id", required=True)
+    mp.add_argument("--task-id", required=True)
+    mp.set_defaults(func=cmd_media_pin)
+
+    sm = sub.add_parser("select-media", help="trusted supervisor: select one completed exact media artifact")
+    sm.add_argument("--run-id", required=True)
+    sm.add_argument("--task-id", required=True)
+    sm.set_defaults(func=cmd_select_media)
 
     rs = sub.add_parser("resume", help="resume a stopped/interrupted run by ID from the ledger checkpoint")
     rs.add_argument("--run-id", default="latest")

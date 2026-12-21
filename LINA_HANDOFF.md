@@ -1,38 +1,66 @@
 # Lina-01 / Beldi Wellness MIX — single private pilot
 
-Read this before dispatch. From this repository run `python3 -B scripts/lina_preflight.py`.
+Read this before dispatch. From the Hybrid repo run `python3 -B scripts/lina_preflight.py`.
 It inventories local prerequisites; exit zero means the inventory ran. It never grants
 permission. Read `~/Desktop/plans/plan.md` (Start here, Lina v2, Serial session gate)
-and the local-media skill. The canonical Kiro spec is `~/Desktop/plans/.kiro/specs/content-studio/`.
+and the local-media skill. The canonical Kiro specs are
+`~/Desktop/plans/.kiro/specs/content-studio/` and
+`~/Desktop/plans/.kiro/specs/lina-integration/`.
 Use a new private job ID; no resuming stopped production or overwriting previous cuts.
 
-## What the next session must resolve before spending GPU time
+## Integration pass completed 2026-12-21 (before any new render)
 
-1. Establish an authorized route and rights. `ai-video --list` returned no approved
-   default on 2026-12-21. H3 is private evaluation only with explicit permission.
-   The signed wrapper needs supervisor-owned signing material, not a worker-supplied
-   key. Check installed `ai-request`, `ai-film`, `studio_phases.py` against the lab;
-   never copy the whole tree. Prove idle-only handoff and original-resident recovery.
-2. Resolve the product front by hash (`REFS` in the diagnostic; workspace v2 differs
-   from the shared front). Obtain authorized open-jar and contents evidence for the
-   demonstration. Only a closed front was identified. Check actual motion duration:
-   a nominal 102-frame source at 24 fps cannot cover 144–192 uninterrupted frames.
-   Require a verified longer source or eligible supplied footage before dispatch.
-3. Use a fresh isolated end-to-end rehearsal before a live pilot. Hybrid consumes
-   `media_contracts` and `media_pins`; no trusted issuer was found in its launcher.
-   A task must have a positive integer pilot cap and isolated execution. Generic
-   text planning and per-shot stages cannot each supply an owner-approved final MP4.
-   Prove stage-specific supervision, correct reservation and restart, trusted
-   independent evidence and exact-hash transfer to delivery. Do not invent receipts,
-   write a dummy `/etc/studio-lina-current.json`, or use host-access mode to bypass this.
-4. Prove the actual writer rejects wrapped/ambiguous drafts and repeated failed
-   critic calls stop within budget. A clearer toy prompt passed; the workshop did
-   not get that prompt. Its writer-success branch resets the critic failure count.
-   Require separate qualified picture, motion, audio and creative review. Q0 was
-   seven basic controls repeated three times. HY6 remains open. Check the pinned
-   browser dependency and real playback; the previous controller run had one failure.
-5. For a held stage, return the earliest blocker, evidence, and smallest decision.
-   Retain work for the same job; never replenish with variant films.
+- **Trusted Hybrid media issuance + selection** verified with synthetic recording
+  fakes: `hybrid media-contract`, `media-pin`, `select-media` and
+  `hybrid run --media-contracts-file` bind canonical contract digests and
+  SHA-256 input pins, validate/pin complete independent receipts (4 criteria +
+  blind/grounded/playback proofs), and select one exact completed artifact after
+  fresh whole-chain verification. Cloud planner MCP cannot issue/select. Hybrid
+  suite **142 OK (3 skipped)**; evidence
+  `~/Desktop/plans/assets/reports/lina-integration-20261221/`.
+- **Installed `~/.agents/scripts/media` reconciled minimally**: 10 lab-verified
+  files (`ai-request`, `ai-film`, `studio_phases.py`, `script_check.py`,
+  `studio_finish.py`, plus new `campaign.py`, `direction_contract.py`,
+  `shot_contract.py`, `timeline.py`, `retention_edit.py`); 17 installed files
+  untouched; originals backed up under the evidence report; exact staged copy
+  passed **201 Studio tests**; preflight drift is `[]`.
+- **Assembler contract tightened** in `studio-lina-3h/tools/assemble.py`:
+  8–10 distinct shots (7–9 unique clips + one endcard), single 72-frame endcard
+  exactly frames 408–480, no pre-endcard product segment, exact cue/VO pairing,
+  all 72 CTA mask rows (`label/hand/face/platform`), one persistent
+  `beldiwellness.com` across 408–480. **22 tools tests OK** (7 new manifest
+  tests + 15 existing render/delivery tests). Old v2/template manifests fail
+  validation before encoding.
+- **Preflight now records** product-reference comparison, open-jar evidence
+  inventory and motion-source frame counts; still read-only diagnostics only.
+
+## Still owner-gated before a live pilot
+
+1. **Authorized generation route/rights.** `ai-video --list` still reports
+   `production_default: null`; H3 is private evaluation only with explicit
+   permission. Do not substitute a model, reuse frozen/rejected clips or treat
+   generic text planning/per-shot stages as owner approval of a final MP4.
+2. **Trusted reservation/delivery authority.** `render_clip.py` requires
+   supervisor-owned `STUDIO_RENDER_KEY_HEX`; `deliver_to_desktop.py` requires
+   root-owned `/etc/studio-lina-current.json`. Both are absent in this process.
+   Tests prove fail-closed behavior, but do not fabricate the key or pin.
+3. **Authentic product reference/open-jar evidence.** Workspace
+   `refs/product-mix.webp` (`b1fe7ab8…0bac`) matches the website v2 closing
+   front and differs from the shared older front (`6300d623…e8f8`). Both are
+   closed fronts; no authentic open-jar/contents evidence exists in refs.
+   Generated open-jar plates are interpretations, not authenticated product
+   evidence. Do not guess packaging or swap references.
+4. **Continuous motion source.** All 10 Lina render clips are **107 frames**
+   (4.458 s); the continuous application proof at frames 192–360 needs **168
+   frames** (7 s). No source covers it; obtain a verified longer source or
+   eligible supplied footage, or redesign/hold.
+5. **Per-capability qualification.** Q0 is fixture-level only (7 controls × 3
+   reps on four arms; shape/order/no-image). Full vision/temporal, taste
+   (owner labels) and audio qualification is unmeasured; technical validation,
+   fake receipts or fixture controls never count as creative acceptance.
+6. **Pilot.** No fresh private pilot was run in this pass and no new output
+   path under `~/Desktop/Visual AI Outputs/Studio/` exists. Previous v2 cuts
+   remain immutable rejected evidence.
 
 ## Proposed cut: “The last little box” (silent picture first)
 

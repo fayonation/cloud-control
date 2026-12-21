@@ -133,6 +133,7 @@ def create_run(
     allow_model_handoff: bool | None = None,
     watchdog_enabled: bool = True,
     requires_rendering: bool | None = None,
+    media_contracts: dict | None = None,
 ) -> tuple[Path, dict]:
     target_path = Path(target).expanduser().resolve()
     if not target_path.is_dir():
@@ -204,6 +205,18 @@ def create_run(
     ledger = new_ledger(rid)
     if task_specs:
         seed_tasks(ledger, task_specs, target_path)
+    if media_contracts is not None:
+        if not isinstance(media_contracts, dict):
+            raise ValueError("media_contracts must be a mapping of task id to contract")
+        if run_dir.resolve().is_relative_to(target_path.resolve()):
+            raise ValueError("unisolated_media")
+        for tid, spec in media_contracts.items():
+            if not isinstance(tid, str) or tid not in ledger.get("tasks", {}):
+                raise ValueError(f"media contract references unknown task: {tid}")
+            try:
+                media_gate.attach_contract(meta, ledger, tid, spec)
+            except media_gate.Hold as exc:
+                raise ValueError(f"media contract for {tid}: {exc}") from exc
     store = LedgerStore(run_dir)
     write_json_private(store.path, ledger)
     write_json_private(run_dir / "run.json", meta)
