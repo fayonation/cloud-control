@@ -41,9 +41,9 @@
   "deepseek-reviewer": {
    "agent": "deepseek-reviewer",
    "provider": "bifrost-local",
-   "model": "bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
-   "route": "bifrost-local/bifrost--deepseek-v4.1-flash-1214-xolotl-fast",
-   "registry_id": "deepseek-v4.1-flash-1214-xolotl-fast",
+   "model": "bifrost--deepseek-v4.1-flash-1214",
+   "route": "bifrost-local/bifrost--deepseek-v4.1-flash-1214",
+   "registry_id": "deepseek-v4.1-flash-1214",
    "vram_mib": 13824,
    "responsibility": "difficult architecture, complex debugging, independent technical review"
   },
