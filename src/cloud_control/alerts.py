@@ -1,4 +1,4 @@
-"""Owner-facing alert fan-out for Hybrid Agent Lab runs.
+"""Owner-facing alert fan-out for Cloud Control runs.
 
 Deterministic and independent of the cloud orchestrator: every alert is written
 to the run's local audit trail (alerts.jsonl + journal + run.json warnings) and,
@@ -105,7 +105,7 @@ def _notify_desktop(title: str, body: str) -> bool:
         return False
     try:
         cp = subprocess.run(
-            [notify, f"Hybrid Lab — {title}", body[:400]],
+            [notify, f"Cloud Control — {title}", body[:400]],
             capture_output=True,
             timeout=DESKTOP_TIMEOUT_S,
         )
@@ -134,7 +134,7 @@ def _notify_origin_session(run_meta: dict, title: str, body: str, *, resume=True
     if not Path(OPENCODE_BIN).is_file():
         return {"ok": False, "skipped": "opencode_missing"}
     prompt = (
-        f"[Hybrid Agent Lab alert] {title}\nRun: {run_id}\n\n{body[:MAX_TEXT]}\n\n"
+        f"[Cloud Control alert] {title}\nRun: {run_id}\n\n{body[:MAX_TEXT]}\n\n"
         "Acknowledge briefly if action is needed; otherwise no reply is required."
     )
     cmd = [

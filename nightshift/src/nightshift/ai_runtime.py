@@ -122,7 +122,7 @@ class IsolatedPi:
             mounts = _mounts(node_modules, sock)
             try:
                 approval = load_approval(self.paths, self.run_id)
-                media = MediaBroker(self.paths, self.run_id, workspace)
+                media = MediaBroker(self.paths, self.run_id, workspace, lease=lease)
                 media_sock = media.start()
                 mounts += ['--ro-bind', str(MEDIA_TOOL), '/media_tool.py',
                            '--ro-bind', media_sock, '/media.sock']

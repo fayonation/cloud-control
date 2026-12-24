@@ -1,7 +1,7 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "opencode-go/mimo-v2.6-flash",
-  "default_agent": "hybrid-mimo",
+  "default_agent": "cloud-mimo",
   "compaction": {
     "auto": false,
     "background": false
@@ -12,24 +12,24 @@
   },
   "permissions": [],
   "agents": {
-    "hybrid-mimo": {
+    "cloud-mimo": {
       "permissions": [
         { "action": "*", "resource": "*", "effect": "deny" },
-        { "action": "hybrid_status", "resource": "*", "effect": "allow" },
-        { "action": "hybrid_add_task", "resource": "*", "effect": "allow" },
-        { "action": "hybrid_delegate", "resource": "*", "effect": "allow" },
-        { "action": "hybrid_check", "resource": "*", "effect": "allow" },
-        { "action": "hybrid_close", "resource": "*", "effect": "allow" }
+        { "action": "cloud_control_status", "resource": "*", "effect": "allow" },
+        { "action": "cloud_control_add_task", "resource": "*", "effect": "allow" },
+        { "action": "cloud_control_delegate", "resource": "*", "effect": "allow" },
+        { "action": "cloud_control_check", "resource": "*", "effect": "allow" },
+        { "action": "cloud_control_close", "resource": "*", "effect": "allow" }
       ]
     },
-    "hybrid-hy4": {
+    "cloud-hy4": {
       "permissions": [
         { "action": "*", "resource": "*", "effect": "deny" },
-        { "action": "hybrid_status", "resource": "*", "effect": "allow" },
-        { "action": "hybrid_add_task", "resource": "*", "effect": "allow" },
-        { "action": "hybrid_delegate", "resource": "*", "effect": "allow" },
-        { "action": "hybrid_check", "resource": "*", "effect": "allow" },
-        { "action": "hybrid_close", "resource": "*", "effect": "allow" }
+        { "action": "cloud_control_status", "resource": "*", "effect": "allow" },
+        { "action": "cloud_control_add_task", "resource": "*", "effect": "allow" },
+        { "action": "cloud_control_delegate", "resource": "*", "effect": "allow" },
+        { "action": "cloud_control_check", "resource": "*", "effect": "allow" },
+        { "action": "cloud_control_close", "resource": "*", "effect": "allow" }
       ]
     }
   },
@@ -75,20 +75,20 @@
   },
   "mcp": {
     "servers": {
-      "hybrid": {
+      "cloud_control": {
         "type": "local",
         "command": [
           "/usr/bin/python3",
           "-B",
-          "scripts/hybrid_mcp.py"
+          "scripts/cloud_control_mcp.py"
         ],
         "cwd": ".",
         "codemode": false,
         "environment": {
-          "HYBRID_RUN_ID": "{env:HYBRID_RUN_ID}",
-          "HYBRID_RUN_DIR": "{env:HYBRID_RUN_DIR}",
-          "HYBRID_TARGET": "{env:HYBRID_TARGET}",
-          "HYBRID_SESSION_ROLE": "cloud"
+          "CLOUD_CONTROL_RUN_ID": "{env:CLOUD_CONTROL_RUN_ID}",
+          "CLOUD_CONTROL_RUN_DIR": "{env:CLOUD_CONTROL_RUN_DIR}",
+          "CLOUD_CONTROL_TARGET": "{env:CLOUD_CONTROL_TARGET}",
+          "CLOUD_CONTROL_SESSION_ROLE": "cloud"
         }
       }
     }

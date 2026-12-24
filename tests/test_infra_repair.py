@@ -19,14 +19,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from hybrid_pilot import alerts, breaker, budget, controller, handoff, paths, preflight, rendering, watchdog_daemon
+from cloud_control import alerts, breaker, budget, controller, handoff, paths, preflight, rendering, watchdog_daemon
 
 TMP_BASE = Path(
     os.environ.get(
         "HYBRID_TEST_TMP",
         "/tmp/opencode" if Path("/tmp/opencode").is_dir() else tempfile.gettempdir(),
     )
-) / "hybrid-agent-lab-tests"
+) / "cloud-control-tests"
 TMP_BASE.mkdir(parents=True, exist_ok=True)
 
 FP_MUSE = "local_unavailable:resource:resident_occupied:muse-glimmer-1.5-30b-q4k:qwen4-worker"
@@ -246,35 +246,85 @@ class HandoffTests(TempEnvMixin, unittest.TestCase):
 
 
 class TransitionSafety(TempEnvMixin,unittest.TestCase):
+    """Cloud Control's handover delegates to the canonical gpu_window owner.
+
+    Patching gpu_window's primitives with an in-memory gate and resident set
+    lets the real prepare/restore flow run through the real swap()/window()
+    code without touching the live admission sidecar or GPU.
+    """
     def setUp(self):
         super().setUp()
-        self.ids=["original"]
-        self.gate=dict(ok=True,paused=False,active_slots=0,queue=0)
-        self.enterContext(mock.patch.object(handoff.resources,"admission_status",side_effect=lambda:dict(self.gate)))
-        self.enterContext(mock.patch.object(handoff.resources,"resident_ids",side_effect=lambda:list(self.ids)))
-        self.enterContext(mock.patch.object(handoff.resources,"local_model_capacity",side_effect=lambda:
-            dict(residents=[dict(id=i,health=True,state="active") for i in self.ids])))
-        self.enterContext(mock.patch.object(handoff.resources,"write_owned"))
-        self.runner=self.enterContext(mock.patch.object(handoff.resources,"_run",side_effect=self.command))
-        self.enterContext(mock.patch.object(handoff,"release_render_engine",return_value={"ok":True}))
+        import sys as _sys
+        _sys.path.insert(0, str(paths.HOME / ".agents" / "scripts" / "llm-render-switcher"))
+        import gpu_window as gw
+        self.gw = gw
+        self.ids = ["original"]
+        self.gate = dict(ok=True, paused=False, active_slots=0, queue=0,
+                         pause_id=None, reason=None)
+        self.calls = []
+        self.pause_hook = None
+        self.enterContext(mock.patch.object(handoff.resources, "admission_status",
+                                            side_effect=lambda: dict(self.gate)))
+        self.enterContext(mock.patch.object(handoff.resources, "resident_ids",
+                                            side_effect=lambda: list(self.ids)))
+        self.enterContext(mock.patch.object(handoff.resources, "local_model_capacity",
+                                            side_effect=lambda: dict(residents=[
+                                                dict(id=i, health=True, state="active") for i in self.ids])))
+        self.enterContext(mock.patch.object(handoff.resources, "write_owned"))
+        self.enterContext(mock.patch.object(handoff, "release_render_engine", return_value={"ok": True}))
+        self.enterContext(mock.patch.object(gw, "resident_ids", side_effect=lambda: list(self.ids)))
+        self.enterContext(mock.patch.object(gw, "resident_rows", side_effect=lambda: [
+            dict(id=i, health=True, state="active") for i in self.ids]))
+        self.enterContext(mock.patch.object(gw, "gate_status",
+                                            side_effect=lambda **kw: dict(self.gate, ok=True)))
+        self.enterContext(mock.patch.object(gw, "control_call", side_effect=self.control))
+        self.enterContext(mock.patch.object(gw, "local_model", side_effect=self.local_model))
+        self.enterContext(mock.patch.object(gw, "release_idle_comfy",
+                                            return_value={"released": True, "state": "stopped"}))
+        self.enterContext(mock.patch.object(gw.time, "sleep"))
 
-    def command(self,args,**kwargs):
-        if args[1:3]==["admission","pause"]:
-            self.gate.update(paused=True,reason=args[4])
-        elif args[1:3]==["admission","resume"]:
-            self.gate.update(paused=False,reason=None)
-        elif args[1]=="stop":
+    def control(self, method, path, body=None, timeout=10.0, **kwargs):
+        if method == "GET" and path == "/status":
+            return 200, dict(self.gate, ok=True)
+        if method == "POST" and path == "/pause":
+            if self.gate.get("paused"):
+                if body.get("pause_id") == self.gate.get("pause_id"):
+                    return 200, {"ok": True, "paused": True,
+                                 "pause_id": self.gate["pause_id"],
+                                 "reason": self.gate["reason"]}
+                return 409, {"ok": False, "paused": True,
+                             "error": {"code": "pause_lease_mismatch"}}
+            if self.pause_hook is not None:
+                outcome = self.pause_hook(body)
+                if outcome is not None:
+                    return outcome
+            self.gate.update(paused=True, reason=body.get("reason"),
+                             pause_id="lease-1")
+            return 200, dict(self.gate, ok=True)
+        if method == "POST" and path == "/resume":
+            if (self.gate.get("paused") and body.get("pause_id") is not None
+                    and body.get("pause_id") != self.gate.get("pause_id")):
+                return 409, {"ok": False, "paused": True,
+                             "error": {"code": "pause_lease_mismatch"}}
+            self.gate.update(paused=False, reason=None, pause_id=None,
+                             active_slots=0, queue=0)
+            return 200, {"ok": True, "paused": False}
+        return 404, {"error": "not_found"}
+
+    def local_model(self, *args, timeout=120.0):
+        self.calls.append(list(args))
+        if args[0] == "stop":
             self.assertTrue(self.gate["paused"])
-            self.assertEqual(args[2:],[self.ids[0],"--idle-only","--yes"])
+            self.assertEqual(args[1:], (self.ids[0], "--yes", "--idle-only"))
             self.ids.clear()
-        elif args[1] in ("start","switch"):
-            self.assertFalse(self.ids or self.gate["paused"])
-            if args[1] == "switch":
-                self.assertEqual(args[3:],["--free-vram","--yes"])
-            self.ids.append(args[2])
-        else:
-            self.fail(str(args))
-        return (0,"","")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        if args[0] == "switch":
+            # the switch itself happens under our own pause lease
+            self.assertTrue(self.gate["paused"])
+            self.assertEqual(args[2:], ("--yes", "--free-vram"))
+            self.ids[:] = [args[1]]
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        return mock.Mock(returncode=0, stdout="", stderr="")
 
     def test_render_park_and_restore_after_failed_start(self):
         meta = dict(run_id="fixture", requires_rendering=True, allow_model_handoff=True,
@@ -283,8 +333,10 @@ class TransitionSafety(TempEnvMixin,unittest.TestCase):
                 dict(state="headroom", remedy="low", automatic_stop_supported=True), dict(state="start_failed")]):
             self.assertEqual(preflight.check_rendering(meta, None, True)["state"], preflight.BLOCKED)
         self.assertEqual(self.ids, [])
+        self.assertFalse(self.gate["paused"])
         self.assertTrue(handoff.restore(run_meta=meta)["ok"])
         self.assertEqual(self.ids, ["original"])
+        self.assertFalse(self.gate["paused"])
 
     def test_no_parking_outside_supervisor_or_with_queue(self):
         meta = dict(run_id="fixture", requires_rendering=True, allow_model_handoff=True,
@@ -294,32 +346,36 @@ class TransitionSafety(TempEnvMixin,unittest.TestCase):
             self.assertIsNone(handoff.read_record())
             self.gate["queue"] = 1
             preflight.check_rendering(dict(meta, _supervised_start=True), None, True)
-        self.runner.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.ids, ["original"])
 
     def test_hold_before_unrecoverable_park(self):
         meta = dict(run_id="fixture", requires_rendering=True, allow_model_handoff=True,
                     caps={"renders": None}, _supervised_start=True)
         with mock.patch.object(rendering, "probe", return_value=dict(state="headroom", remedy="low")):
             self.assertEqual(preflight.check_rendering(meta, None, True)["state"], preflight.BLOCKED)
-        self.runner.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.ids, ["original"])
         self.assertIsNone(handoff.read_record())
 
     def test_pause_failure_no_stop(self):
-        with mock.patch.object(handoff,"pause_admission",return_value=False):
-            self.assertFalse(handoff._transition(self.ids,"next","me",5)["ok"])
-        self.runner.assert_not_called()
+        self.pause_hook = lambda body: (503, {"ok": False, "error": "sidecar_unavailable"})
+        self.assertFalse(handoff._transition(self.ids, "next", "me", 5)["ok"])
+        self.assertEqual(self.ids, ["original"])
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.gate["paused"])
 
     def test_race_after_pause(self):
-        for change in (dict(active_slots=1),dict(queue=1),dict(reason="other")):
-            self.gate.update(paused=False,queue=0,active_slots=0)
-            def pause(reason):
-                self.gate.update(paused=True,reason=reason)
-                self.gate.update(change)
-                return True
-            with mock.patch.object(handoff,"pause_admission",side_effect=pause):
-                self.assertFalse(handoff._transition(self.ids,"next","me",5)["ok"])
-            self.assertEqual(self.ids,["original"])
-            self.assertEqual(self.gate["paused"],"reason" in change)
+        def pause(body):
+            self.gate.update(paused=True, reason=body.get("reason"), pause_id="lease-1",
+                             active_slots=1)
+            return 200, dict(self.gate, ok=True)
+        self.pause_hook = pause
+        self.assertFalse(handoff._transition(self.ids, "next", "me", 5)["ok"])
+        self.assertEqual(self.ids, ["original"])
+        self.assertEqual(self.calls, [])
+        # the lease this transition took was released (no stuck indefinite pause)
+        self.assertFalse(self.gate["paused"])
 
     def test_two_role_chain_restores_original(self):
         folder,meta=controller.create_run(self.target,"test",allow_model_handoff=True)
@@ -332,6 +388,7 @@ class TransitionSafety(TempEnvMixin,unittest.TestCase):
                 self.assertTrue(handoff.prepare(folder,meta,role)["ok"])
         self.assertTrue(handoff.restore(run_meta=meta)["ok"])
         self.assertEqual(self.ids,["original"])
+        self.assertFalse(self.gate["paused"])
 
     def test_failed_probe_preserves_restore(self):
         folder,meta=controller.create_run(self.target,"test",allow_model_handoff=True)
@@ -343,10 +400,10 @@ class TransitionSafety(TempEnvMixin,unittest.TestCase):
     def test_restore_refuses_unconfirmed_pause(self):
         rec=dict(run_id="fixture",previous_resident="other",switched_to="original")
         handoff.write_record(rec)
-        with mock.patch.object(handoff,"pause_admission",return_value=False):
-            self.assertFalse(handoff.restore(run_meta=rec)["ok"])
+        self.pause_hook = lambda body: (503, {"ok": False, "error": "refused"})
+        self.assertFalse(handoff.restore(run_meta=rec)["ok"])
         self.assertEqual(handoff.read_record(),rec)
-        self.runner.assert_not_called()
+        self.assertEqual(self.calls, [])
 
     def test_comfy_only(self):
         down=dict(running=False,ready=False,unknown=False,busy=False,managed=False,automatic_stop_supported=True)

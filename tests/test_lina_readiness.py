@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import unittest
 
-from hybrid_pilot import media_gate, report
+from cloud_control import media_gate, report
 from scripts.lina_preflight import manifest_faults
 
 

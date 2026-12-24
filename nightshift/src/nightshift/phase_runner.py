@@ -16,75 +16,81 @@ def command(*args):
 
 
 class Switcher:
+    """Compatibility adapter over the canonical GPU-window owner.
+
+    All pauses, drain checks, idle-stops and switches are performed by
+    ``~/.agents/scripts/llm-render-switcher/gpu_window.py`` (leased pauses, never an
+    indefinite one).  Kept so Night Shift's phase runner / old callers keep a
+    stable method surface.
+    """
     managed_residency = True  # Owner approved managed automatic handoff 2026-12-16.
 
     def __init__(self, studio):
         self.studio = studio
 
+    @staticmethod
+    def _gw():
+        import sys
+        path = str(Path.home() / ".agents" / "scripts" / "llm-render-switcher")
+        if path not in sys.path:
+            sys.path.insert(0, path)
+        import gpu_window
+        return gpu_window
+
     def gate(self):
-        return json.loads(command('local-model', 'admission', 'status', '--json'))
+        gate = self._gw().gate_status()
+        if not isinstance(gate, dict):
+            return {"reachable": False, "paused": None, "reason": None,
+                    "active_slots": None, "queue": None}
+        return {"reachable": True, "paused": bool(gate.get("paused")),
+                "reason": gate.get("reason"),
+                "active_slots": gate.get("active_slots"),
+                "queue": gate.get("queue")}
 
     def current(self):
-        rows = json.loads(command('local-model', 'capacity', '--json'))['residents']
+        gw = self._gw()
+        rows = gw.resident_rows()
         if not rows:
             return None
-        if len(rows) != 1 or rows[0]['health'] is not True or rows[0]['state'] != 'active':
+        if len(rows) != 1 or rows[0].get("health") is not True \
+                or rows[0].get("state") != "active":
             raise Hold('Shared or unhealthy resident')
-        return rows[0]['id']
+        return rows[0]["id"]
 
     def idle(self, owner=None):
-        gate = self.gate()
-        if (gate['reachable'] is not True or gate['active_slots'] != 0 or gate['queue'] != 0
-                or gate['paused'] is not bool(owner) or (owner and gate['reason'] != owner)):
-            raise Hold('Admission busy, paused or unknown')
+        gw = self._gw()
+        try:
+            gw.require_idle()
+        except gw.WindowError as exc:
+            raise Hold('Admission busy, paused or unknown') from exc
 
     def release(self, owner):
-        gate = self.gate()
-        if gate['reachable'] and gate['paused'] and gate['reason'] == owner:
-            command('local-model', 'admission', 'resume', '--yes')
+        """Legacy cleanup: resume an indefinite pause left by an old run."""
+        gw = self._gw()
+        gate = gw.gate_status()
+        if not isinstance(gate, dict):
+            return
+        if (gate.get("paused") and not gate.get("pause_expires_at")
+                and gate.get("reason") == owner):
+            gw.control_call("POST", "/resume", {})
 
     def transition(self, target, allowed, owner):
-        gate = self.gate()
-        if gate.get('paused') and gate.get('reason') == owner:
-            self.release(owner)
+        gw = self._gw()
         actual = self.current()
         if actual == target:
             return
-        self.idle()
         if actual and actual not in allowed:
             raise Hold('Unrelated resident')
         if not self.managed_residency:
             raise Hold('Owner-only resident: automatic handoff unavailable')
-        if actual:
-            if '--idle-only' not in command('local-model', '--help'):
-                raise Hold('Switcher lacks idle-only stop')
-            try:
-                command('local-model','admission','pause','--reason',owner,'--yes')
-                self.idle(owner)
-                if self.current() != actual:
-                    raise Hold('Resident changed while draining')
-                command('local-model','stop',actual,'--idle-only','--yes')
-                if self.current() is not None:
-                    raise Hold('Resident did not release')
-            finally:
-                self.release(owner)
-        if target:
-            self.idle()
-            with self.studio.render_gate('studio-release'):
-                self.studio.release_idle_comfy()
-            if self.current() is not None:
-                raise Hold('GPU claimed by another job')
-            # If the baseline desktop leaves the model a few MiB short, use the
-            # switcher's approved temporary app-parking path and verify health.
-            try:
-                command('local-model','start',target)
-            except subprocess.CalledProcessError as error:
-                detail = ((error.stderr or error.stdout or '') or str(error))[-400:]
-                if 'VRAM' not in detail and 'MiB' not in detail and 'needs about' not in detail:
-                    raise Hold('Model start failed: '+detail)
-                command('local-model','run-alone',target,'--yes','--free-vram')
-            if self.current() != target:
-                raise Hold('Model not healthy')
+        try:
+            gw.swap(target, owner, ttl=120.0, idle_wait=60.0, drain_wait=0.0,
+                    release_comfy=bool(target), say=lambda _message: None)
+        except gw.WindowError as exc:
+            raise Hold(str(exc)) from exc
+        if self.current() != target:
+            raise Hold('Resident did not release' if target is None
+                       else 'Model not healthy')
 
 
 def drive(path, stages, switcher, reviewer, *, deadline):

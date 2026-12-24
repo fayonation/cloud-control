@@ -1,21 +1,21 @@
 ---
-name: hybrid-agent-lab
-description: Use when the owner says "use Hybrid Agent Lab", "use the hybrid lab", "Hybrid Agent Lab this", "Hybrid Agent Lab nightshift mode" / "Night Shift mode" together with the hybrid lab (long/overnight session), or asks to run, check status, stop, resume or report a Hybrid Agent Lab run, from any harness or medium (OpenCode, DSH, Pi, Claude, Cursor, Codex, local or cloud). Routes the goal through the lab launcher instead of recreating its workflow.
+name: cloud-control
+description: Use when the owner says "use Cloud Control", "Cloud Control this", "Cloud Control nightshift mode" / "Night Shift mode" with Cloud Control (long/overnight session), or asks to run, check status, stop, resume or report a Cloud Control run, from any harness or medium (OpenCode, DSH, Pi, Claude, Cursor, Codex, local or cloud). Formerly "Hybrid Agent Lab" / "hybrid lab". Routes the goal through the launcher instead of recreating its workflow.
 ---
 
-# Hybrid Agent Lab manager
+# Cloud Control manager
 
 The lab is the shared workstation orchestration pilot at
-`$HOME/ai-workspace/projects/hybrid-agent-lab`. It runs a scoped cloud
+`$HOME/ai-workspace/projects/cloud-control`. It runs a scoped cloud
 orchestrator (MiMo by default, Hy4 selectable) through a local MCP boundary;
 local Qwen4 Basalt NVFP4 / DeepSeek workers do the technical work; the controller
 owns the local ledger, bounded report validation, evidence checks, budget limits,
 resource safety and a Night Shift-style long-session supervisor.
 
-**Both modes live in this repo:** Hybrid Agent Lab (`bin/hybrid`, this skill, short
+**Both modes live in this repo:** Cloud Control (`bin/cloud-control`, this skill, short
 or `--hours` long-session supervisor) and the full isolated **Night Shift** controller
 (`nightshift/`, launcher `bin/nightshift`, shared skill
-`~/.agents/skills/nightshift/SKILL.md`). "Hybrid Agent Lab nightshift mode" means this
+`~/.agents/skills/nightshift/SKILL.md`). "Cloud Control nightshift mode" means this
 skill's long-session supervisor; bare "Night Shift" means the isolated controller.
 Either or both are available — don't edit the same target tree concurrently.
 
@@ -26,8 +26,8 @@ non-lab task. If this harness has no shell tool, give the owner the exact comman
 or route the request to a shell-capable agent; do not pretend it was activated.
 
 ```sh
-LAB="$HOME/ai-workspace/projects/hybrid-agent-lab"
-HB="$LAB/bin/hybrid"
+LAB="$HOME/ai-workspace/projects/cloud-control"
+HB="$LAB/bin/cloud-control"
 ```
 
 ## When the owner says to use the lab for a task
@@ -69,7 +69,7 @@ HYBRID_GOAL
    - Default orchestrator: `mimo`. Use `--orchestrator hy4` only when the owner
      asks for it.
    - For an owner-requested long/overnight/benchmark session — including phrases
-     like "Hybrid Agent Lab nightshift mode" or "long session" — pass `--hours H`
+     like "Cloud Control nightshift mode" or "long session" — pass `--hours H`
      (0 < H <= 24; default 8; if H is omitted use 8). This selects the owner-requested `long_session`
      profile (approved 2026-12-18) and a persisted deadline; short ordinary
      tasks omit `--hours` and use the approved `first_trial` default. Do not
@@ -84,9 +84,11 @@ HYBRID_GOAL
      is the controller's job, not the owner's.
    - **Managed model handoff** (default on for `long_session`/`continuous_loop`
      runs, owner-authorized 2026-12-20): if a foreign model is resident, the
-     controller pauses admission, waits (bounded) for it to drain, switches via
-     the engine switcher, verifies with a bounded real inference probe, then
-     resumes admission. It never force-stops an active chat and never
+     handoff owner `~/.agents/scripts/llm-render-switcher/gpu_window.py` takes a
+     leased admission pause (auto-expires), waits (bounded) for drain, idles
+     and switches via the engine switcher, then releases its lease; the
+     controller verifies with a bounded real inference probe. It never
+     force-stops an active chat, never leaves an indefinite pause and never
      substitutes a different model. The previous resident is restored
      (idle-only) when the run ends, is cancelled, times out or crashes; the
      obligation is persisted in `runs/_state/model_handoff.json` and
@@ -159,7 +161,7 @@ attempts, 0 completed tasks, one `resident_occupied` infra blocker retried per
 task, renders budget `0`, no owner warning). All of it is deterministic,
 consumes zero cloud attempts and is covered by `tests/test_infra_repair.py`.
 
-- **Deterministic preflight** (`preflight.py`, `bin/hybrid preflight`): checks
+- **Deterministic preflight** (`preflight.py`, `bin/cloud-control preflight`): checks
   launcher, parent capability, workspace isolation, roles/routes, gateway,
   admission gate, resource fit, model-switch feasibility, services (key,
   guard, bwrap), managed render route, outputs, job/profile compatibility,
@@ -201,17 +203,17 @@ consumes zero cloud attempts and is covered by `tests/test_infra_repair.py`.
   closed to disabled). Cloud caps are always hard bounds. `long_session`
   renders are unmetered (local renders are not rationed like cloud spend);
   `setup_smoke`/`first_trial` keep renders disabled. Rendering jobs get
-  read-only access to the managed `visual-ai-control` route inside the worker
+  read-only access to the managed `comfy-maestro-control` route inside the worker
   sandbox (never a hand-rolled pipeline); validated reports meter video
   outputs. `ai-video` still fails closed without an approved local default.
 
 ## Rules and boundaries
 
 - **Never move the current (or any parent/child) session into the lab repo.**
-  `opencode.session.move` or an API move into `projects/hybrid-agent-lab` applies
+  `opencode.session.move` or an API move into `projects/cloud-control` applies
   the lab's `.opencode` config to that session; a restrictive config can brick it
   (2026-12-20 incident: 52 sessions lost all tools). Operate the lab exclusively
-  through `bin/hybrid` from the session's current directory, using absolute
+  through `bin/cloud-control` from the session's current directory, using absolute
   `--target` paths or a dedicated task workspace. If a session was moved and lost
   tools: diagnose with `python3 ~/.agents/scripts/opencode_capability_check.py
   <dir>`, then move it back with `opencode api POST /api/session/<id>/move -d
@@ -235,9 +237,9 @@ consumes zero cloud attempts and is covered by `tests/test_infra_repair.py`.
 - Do not ask the owner to select/load local models or to free GPU memory. If
   VRAM is blocked, the controller retries through the existing engine switcher
   (including small approved `--free-vram` parking) and, for authorized
-  continuous-loop runs, the managed handoff (pause admission → drain → switch
-  → probe → restore idle-only). Never force-stop an occupied model or
-  substitute a different one; only report a blocker if the managed path
-  still fails.
+  continuous-loop runs, the managed handoff (canonical `gpu_window` leased
+  pause → drain → switch → probe → restore idle-only). Never force-stop an
+  occupied model or substitute a different one; only report a blocker if the
+  managed path still fails.
 - If the lab folder or launcher is missing, report the missing integration and
   stop; do not invent results.

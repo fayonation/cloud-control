@@ -8,6 +8,7 @@ directory per run.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import admission
 from .paths import LabPaths, atomic_write, canonical, is_within, safe_relative, sha256_file
 
 DEFAULT_OUTPUT_ROOT = os.path.expanduser('~/Desktop/Visual AI Outputs/NightShift')
@@ -247,9 +249,11 @@ def _bounded_int(value, low, high, what):
 class MediaBroker:
     """Narrow controller-side socket. One JSON request, one JSON reply."""
 
-    def __init__(self, paths: LabPaths, run_id: str, workspace: str | Path) -> None:
+    def __init__(self, paths: LabPaths, run_id: str, workspace: str | Path,
+                 lease=None) -> None:
         self.paths = paths
         self.run_id = run_id
+        self.lease = lease
         self.workspace = canonical(workspace)
         self.approval = load_approval(paths, run_id)
         self.outdir = canonical(self.approval['output_dir'])
@@ -285,6 +289,26 @@ class MediaBroker:
             os.rmdir(self._dir)
         except OSError:
             pass
+
+    @contextlib.contextmanager
+    def _gpu_window(self, op: str):
+        """Run a GPU media op inside the canonical leased GPU window.
+
+        The task's admission slot is suspended for the duration so the window
+        owner (llm-render-switcher/gpu_window) can drain, pause admission, idle-stop
+        the resident LLM, run ComfyUI, then restore the resident; the slot is
+        re-acquired before the worker gets its reply.
+        """
+        import sys
+        path = str(Path.home() / ".agents" / "scripts" / "llm-render-switcher")
+        if path not in sys.path:
+            sys.path.insert(0, path)
+        import gpu_window as gw
+        with admission.gpu_slot(self.lease):
+            with gw.window(f"nightshift media {op}", ttl=120.0, idle_wait=600.0,
+                           start_comfy=False, restore=True, release_comfy=True,
+                           say=gw.stderr_say):
+                yield
 
     def handle(self, request) -> dict:
         if not isinstance(request, dict) or not isinstance(request.get('op'), str):
@@ -545,8 +569,9 @@ class MediaBroker:
         if request.get('steps') is not None:
             argv += ['--steps', str(_bounded_int(request['steps'], 1, 100, 'steps'))]
         try:
-            done = _run(argv, timeout=1800)
-        except subprocess.SubprocessError as error:
+            with self._gpu_window('plate'):
+                done = _run(argv, timeout=1800)
+        except Exception as error:
             elapsed = time.monotonic() - started
             self._record(request, rel, target, {}, status='failed', elapsed=elapsed, reason=str(error))
             raise MediaError(str(error)) from error
@@ -611,8 +636,12 @@ class MediaBroker:
                 argv += ['--seed', str(_bounded_int(request['seed'], 0, 2**31 - 1, 'seed'))]
             kind = 'audio'
         try:
-            done = _run(argv, timeout=1800)
-        except subprocess.SubprocessError as error:
+            if op in ('image', 'video'):
+                with self._gpu_window(op):
+                    done = _run(argv, timeout=1800)
+            else:
+                done = _run(argv, timeout=1800)
+        except Exception as error:
             elapsed = time.monotonic() - started
             self._record(request, rel, target, {}, status='failed', elapsed=elapsed,
                          reason=str(error))

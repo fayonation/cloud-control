@@ -50,13 +50,13 @@ def build_xdg_config(
     plugins_dir = ensure_private_dir(cfg_dir / "plugins")
     for src in sorted((OPENCODE_DIR / "agents").glob("*.md")):
         _copy_file(src, agents_dir / src.name)
-    plugin_src = OPENCODE_DIR / "plugins" / "hybrid-guard.ts"
+    plugin_src = OPENCODE_DIR / "plugins" / "cloud-control-guard.ts"
     if plugin_src.exists():
         _copy_file(plugin_src, plugins_dir / plugin_src.name)
 
     roles = load_roles()
     local_roles = roles.get("local") or {}
-    key_path = "/run/hybrid/local.key" if sandbox else str(LOCAL_KEY_PATH)
+    key_path = "/run/cloud-control/local.key" if sandbox else str(LOCAL_KEY_PATH)
     model_map: dict[str, dict] = {}
     for role_name, cfg in local_roles.items():
         if not isinstance(cfg, dict) or not cfg.get("model"):
@@ -93,21 +93,21 @@ def build_xdg_config(
     }
     if session_role == "cloud":
         orch = (roles.get("cloud") or {}).get(orchestrator) or {}
-        config["default_agent"] = orch.get("agent") or "hybrid-mimo"
+        config["default_agent"] = orch.get("agent") or "cloud-mimo"
         config["model"] = orch.get("route") or "opencode-go/mimo-v2.6-flash"
         config["mcp"] = {
             "servers": {
-                "hybrid": {
+                "cloud_control": {
                     "type": "local",
-                    "command": ["/usr/bin/python3", "-B", str(SCRIPTS_DIR / "hybrid_mcp.py")],
+                    "command": ["/usr/bin/python3", "-B", str(SCRIPTS_DIR / "cloud_control_mcp.py")],
                     "cwd": str(PILOT_ROOT),
                     "codemode": False,
                     "environment": {
-                        "HYBRID_RUN_ID": run_id,
-                        "HYBRID_RUN_DIR": str(run_dir),
-                        "HYBRID_TARGET": str(target),
-                        "HYBRID_PILOT_ROOT": str(PILOT_ROOT),
-                        "HYBRID_SESSION_ROLE": "cloud",
+                        "CLOUD_CONTROL_RUN_ID": run_id,
+                        "CLOUD_CONTROL_RUN_DIR": str(run_dir),
+                        "CLOUD_CONTROL_TARGET": str(target),
+                        "CLOUD_CONTROL_ROOT": str(PILOT_ROOT),
+                        "CLOUD_CONTROL_SESSION_ROLE": "cloud",
                     },
                 }
             }

@@ -1,6 +1,6 @@
 # Lina-01 / Beldi Wellness MIX — single private pilot
 
-Read this before dispatch. From the Hybrid repo run `python3 -B scripts/lina_preflight.py`.
+Read this before dispatch. From the Cloud Control repo run `python3 -B scripts/lina_preflight.py`.
 It inventories local prerequisites; exit zero means the inventory ran. It never grants
 permission. Read `~/Desktop/plans/plan.md` (Start here, Lina v2, Serial session gate)
 and the local-media skill. The canonical Kiro specs are
@@ -10,13 +10,14 @@ Use a new private job ID; no resuming stopped production or overwriting previous
 
 ## Integration pass completed 2026-12-21 (before any new render)
 
-- **Trusted Hybrid media issuance + selection** verified with synthetic recording
-  fakes: `hybrid media-contract`, `media-pin`, `select-media` and
-  `hybrid run --media-contracts-file` bind canonical contract digests and
+- **Trusted Cloud Control media issuance + selection** verified with synthetic recording
+  fakes: `cloud-control media-contract`, `media-pin`, `select-media` and
+  `cloud-control run --media-contracts-file` (the controller CLI was `hybrid`
+  until the 2026-12-24 rename) bind canonical contract digests and
   SHA-256 input pins, validate/pin complete independent receipts (4 criteria +
   blind/grounded/playback proofs), and select one exact completed artifact after
-  fresh whole-chain verification. Cloud planner MCP cannot issue/select. Hybrid
-  suite **142 OK (3 skipped)**; evidence
+  fresh whole-chain verification. Cloud planner MCP cannot issue/select. Cloud
+  Control suite (then `hybrid`) **142 OK (3 skipped)**; evidence
   `~/Desktop/plans/assets/reports/lina-integration-20261221/`.
 - **Installed `~/.agents/scripts/media` reconciled minimally**: 10 lab-verified
   files (`ai-request`, `ai-film`, `studio_phases.py`, `script_check.py`,

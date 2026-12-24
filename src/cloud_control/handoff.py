@@ -1,18 +1,22 @@
-"""Managed local model handoff for authorized Hybrid Lab / Nightshift jobs.
+"""Managed local model handoff for authorized Cloud Control / Nightshift jobs.
 
 Owner authorization (2026-12-20 incident mission): managed automatic model
-handoff is allowed for Studio and Hybrid Lab Nightshift jobs. This module
-implements it through the EXISTING trusted machinery only — the engine
-switcher (`local-model switch/start/stop`), the admission sidecar
-(`local-admit-client`, `local-model admission pause/resume`) and the Bifrost
-gateway. It is not a second model manager.
+handoff is allowed for Studio and Cloud Control Nightshift jobs.
+
+This module owns only the *obligation*: which resident was displaced, which
+model this role needs, the fcntl lock and the real inference probe. The actual
+GPU handover (leased admission pause, drain check, idle-stop, start, restore)
+is performed by the single owner ``~/.agents/scripts/llm-render-switcher/gpu_window.py``
+via ``gpu_window.swap`` — this module never pauses admission, stops or starts a
+model itself.
 
 Guarantees:
 - Discovers the actual resident model before deciding anything.
 - Reuses the resident when it is suitable and authorized (no switch).
-- When switching: pauses admission, verifies every active and queued request
-  has drained, then uses the switcher. Never force-stops an occupied model,
-  never interrupts an active chat or unrelated workload.
+- When switching: ``gpu_window.swap`` takes a leased pause, verifies zero
+  active and queued requests, idle-stops and starts the target, releases only
+  its own lease. Never force-stops an occupied model, never interrupts an
+  active chat or unrelated workload.
 - Verifies readiness with a real bounded inference probe (lease + tiny
   completion) before declaring success.
 - Persists enough state (runs/_state/model_handoff.json, fcntl-locked) for
@@ -49,6 +53,16 @@ RESTORE_TIMEOUT_S = 300.0
 
 class HandoffBusy(RuntimeError):
     pass
+
+
+def _gpu_window():
+    """Import the single handover owner (llm-render-switcher/gpu_window.py)."""
+    import sys
+    path = str(paths.HOME / ".agents" / "scripts" / "llm-render-switcher")
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    import gpu_window
+    return gpu_window
 
 
 def _state_dir() -> Path:
@@ -145,35 +159,31 @@ def _residents_match(ids):
 
 
 def _transition(ids, target, reason, timeout):
-    """No generic switch: stop only the named verified idle resident, then start."""
-    adm=resources.admission_status()
-    if not _idle(adm) or adm.get("paused") is not False or not _residents_match(ids):
-        return {"ok":False,"error":"handoff_state_changed"}
-    if ids:
-        if not pause_admission(reason):
-            return {"ok":False,"error":"pause_failed"}
-        try:
-            gate=resources.admission_status()
-            if (not _idle(gate) or gate.get("paused") is not True
-                    or gate.get("reason")!=reason or not _residents_match(ids)):
-                return {"ok":False,"error":"drain_unverified"}
-            rc,_,_=resources._run([str(paths.LOCAL_MODEL_BIN),"stop",ids[0],"--idle-only","--yes"],timeout=timeout)
-            if rc or not _residents_match([]):
-                return {"ok":False,"error":"idle_stop_failed"}
-        finally:
-            gate=resources.admission_status() or {}
-            if gate.get("paused") is True and gate.get("reason")==reason:
-                if not resume_admission():
-                    raise HandoffBusy("resume_failed")
-    gate=resources.admission_status()
-    if not _idle(gate) or gate.get("paused") is not False or not _residents_match([]):
-        return {"ok":False,"error":"start_state_changed"}
-    if target is None:
-        return {"ok": True}
-    rc,_,_=resources._run([str(paths.LOCAL_MODEL_BIN),"switch",target,"--free-vram","--yes"],timeout=timeout)
-    if rc or not _residents_match([target]):
-        return {"ok":False,"error":"start_unverified"}
-    return {"ok":True}
+    """Leased transition through the canonical GPU window owner.
+
+    Keeps the Cloud Control error vocabulary (handoff_state_changed /
+    idle_stop_failed / start_unverified); the lease, drain check, idle-stop and
+    switch itself live in gpu_window.swap.
+    """
+    gw = _gpu_window()
+    current = resources.resident_ids()
+    if sorted(current) != sorted(list(ids)):
+        return {"ok": False, "error": "handoff_state_changed"}
+    try:
+        gw.swap(target, reason,
+                ttl=min(120.0, max(30.0, float(timeout))),
+                idle_wait=max(0.0, float(timeout)), drain_wait=0.0,
+                release_comfy=False, say=lambda _message: None)
+    except gw.WindowError as exc:
+        message = str(exc)
+        if "resident stayed busy" in message or "idle wait" in message:
+            return {"ok": False, "error": "idle_stop_failed"}
+        if "could not start" in message or "unexpected residents" in message:
+            return {"ok": False, "error": "start_unverified"}
+        return {"ok": False, "error": "handoff_state_changed", "detail": message[:200]}
+    if resources.resident_ids() != ([target] if target else []):
+        return {"ok": False, "error": "start_unverified"}
+    return {"ok": True}
 
 
 def drain_wait(timeout_s: float = DRAIN_TIMEOUT_S) -> bool:
@@ -187,15 +197,12 @@ def drain_wait(timeout_s: float = DRAIN_TIMEOUT_S) -> bool:
         time.sleep(DRAIN_POLL_S)
 
 
-def pause_admission(reason: str) -> bool:
-    rc, _, _ = resources._run(
-        [str(paths.LOCAL_MODEL_BIN), "admission", "pause", "--reason", reason, "--yes"],
-        timeout=30,
-    )
-    return rc == 0
-
-
 def resume_admission() -> bool:
+    """Operator-level resume; only for legacy indefinite pauses left by old runs.
+
+    Leased pauses (the only kind current code creates, via gpu_window) expire
+    by themselves, so nothing in the handover path pauses indefinitely.
+    """
     rc, _, _ = resources._run(
         [str(paths.LOCAL_MODEL_BIN), "admission", "resume", "--yes"],
         timeout=30,
@@ -211,40 +218,29 @@ def resume_if_pilot_owned(run_id="") -> dict:
     if not adm.get("paused"):
         return {"ok": True, "skipped": "not_paused"}
     reason = str(adm.get("reason") or "")
-    if not run_id or reason not in (f"hybrid-handoff:{run_id}",f"hybrid-restore:{run_id}"):
+    if not run_id or reason not in (f"cloud-control-handoff:{run_id}",
+                                    f"cloud-control-restore:{run_id}",
+                                    f"hybrid-handoff:{run_id}",
+                                    f"hybrid-restore:{run_id}"):
         return {"ok": False, "error": "pause_not_pilot_owned", "reason": reason}
     ok = resume_admission()
     return {"ok": ok, "error": None if ok else "resume_failed", "reason": reason}
 
 
 def release_render_engine() -> dict:
-    """Stop an idle managed ComfyUI before a local text model needs VRAM."""
-    tool = paths.HOME / ".local/bin/visual-ai-control"
-    if not tool.is_file():
-        return {"ok": True, "skipped": "no_control"}
-    rc, out, _ = resources._run([str(tool), "status", "--json"], timeout=40)
-    if rc != 0:
-        return {"ok": False, "error": "render_status_unavailable"}
+    """Stop an idle managed ComfyUI before a local text model needs VRAM.
+
+    Delegates to the canonical owner (gpu_window.release_idle_comfy), which
+    verifies ownership and idleness before stopping and re-checks the result.
+    """
     try:
-        comfy = (json.loads(out).get("engines") or {}).get("comfy") or {}
-    except (ValueError, AttributeError):
-        return {"ok": False, "error": "render_status_malformed"}
-    if not comfy.get("running"):
-        return {"ok": True, "skipped": "render_down"}
-    # The managed stop itself verifies ownership, authenticated quiesce and
-    # whole-process coverage. Safe refusal happens there; no pre-reject on
-    # transient status metadata (busy/jobs/session observation race).
-    rc, out, _ = resources._run([str(tool), "stop", "comfy", "--json"], timeout=120)
-    if rc != 0:
-        return {"ok": False, "error": "render_release_refused"}
-    rc, out, _ = resources._run([str(tool), "status", "--json"], timeout=40)
-    try:
-        comfy = (json.loads(out).get("engines") or {}).get("comfy") or {} if rc == 0 else {}
-    except (ValueError, AttributeError):
-        comfy = {}
-    if rc != 0 or comfy.get("running") or comfy.get("unknown"):
-        return {"ok": False, "error": "render_release_unverified"}
-    return {"ok": True, "released": "comfy"}
+        info = _gpu_window().release_idle_comfy()
+    except Exception as exc:  # WindowError or transport error -> safe refusal
+        return {"ok": False, "error": "render_release_refused",
+                "detail": str(exc)[:200]}
+    if info.get("released"):
+        return {"ok": True, "released": "comfy"}
+    return {"ok": True, "skipped": "render_down"}
 
 
 def probe_model(run_dir: Path, run_id: str, role: str, timeout_s: float = PROBE_TIMEOUT_S) -> dict:
@@ -264,7 +260,7 @@ def probe_model(run_dir: Path, run_id: str, role: str, timeout_s: float = PROBE_
         key = key_path.read_text(encoding="utf-8").strip()
     except OSError:
         return {"ok": False, "error": "local_key_unreadable"}
-    # Admission is exercised inline by the local-admit proxy on every /v1
+    # Admission is exercised inline by the local-inference-gatekeeper proxy on every /v1
     # request. An out-of-band lease here would occupy the single slot and make
     # the probe's own request queue behind it (self-deadlock; observed
     # 2026-12-20 on the resident-reuse path), so the probe never pre-leases.
@@ -385,7 +381,7 @@ def prepare(run_dir: Path, run_meta: dict, role: str, timeout_s: float = SWITCH_
             write_record(dict(schema=1,run_id=run_id,role=role,previous_resident=previous,
                               switched_to=required,departing=ids_before[0] if ids_before else None,
                               started_at=now_iso(),state="transition"))
-            switch = _transition(ids_before,required,f"hybrid-handoff:{run_id}",timeout_s)
+            switch = _transition(ids_before,required,f"cloud-control-handoff:{run_id}",timeout_s)
             if not switch.get("ok"):
                 telemetry.append_metric(
                     run_dir,
@@ -466,7 +462,7 @@ def park_for_render(meta):
                               previous_resident=prior.get("previous_resident", ids[0]),
                               switched_to="render-parked", departing=ids[0],
                               started_at=now_iso(), state="transition"))
-            return _transition(ids, None, f"hybrid-handoff:{run_id}", SWITCH_TIMEOUT_S)
+            return _transition(ids, None, f"cloud-control-handoff:{run_id}", SWITCH_TIMEOUT_S)
     except HandoffBusy as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -538,10 +534,10 @@ def restore(record: dict | None = None, run_meta: dict | None = None, timeout_s:
             if admission_busy():
                 return {"ok": False, "error": "admission_busy",
                         "remedy": "the resident serves active work; restoration retries when idle (never forced)"}
-            switch = _transition(ids,str(previous),f"hybrid-restore:{rec_run}",timeout_s)
+            switch = _transition(ids,str(previous),f"cloud-control-restore:{rec_run}",timeout_s)
             if not switch.get("ok"):
                 return {"ok": False, "error": "restore_switch_failed", "previous": previous,
-                        "remedy": "keep the current resident and retry `hybrid restore-model` when idle"}
+                        "remedy": "keep the current resident and retry `cloud-control restore-model` when idle"}
             clear_record()
             if rec_run:
                 telemetry.append_metric(

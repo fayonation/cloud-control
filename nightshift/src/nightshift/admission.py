@@ -14,6 +14,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from .config import load_models, resolve_endpoint
@@ -26,15 +27,15 @@ class AdmissionError(RuntimeError):
 
 def _which_client() -> str:
     from pathlib import Path
-    path = shutil.which('local-admit-client')
+    path = shutil.which('gatekeeper-client')
     if not path:
-        for candidate in (Path.home() / '.local/bin/local-admit-client',
-                          Path('/usr/local/bin/local-admit-client')):
+        for candidate in (Path.home() / '.local/bin/gatekeeper-client',
+                          Path('/usr/local/bin/gatekeeper-client')):
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 path = str(candidate)
                 break
     if not path:
-        raise AdmissionError('local-admit-client missing')
+        raise AdmissionError('gatekeeper-client missing')
     return path
 
 
@@ -131,6 +132,10 @@ class Lease:
     request_id: str
     model: str
     decision: str = 'admitted'
+    max_tokens: int = 4096
+    deadline_s: int = 600
+    priority: str = 'fast'
+    resumed: int = 0
 
     def release(self, outcome: str = 'completed') -> None:
         if not self.lease_id:
@@ -139,6 +144,60 @@ class Lease:
             _client(['release', '--lease-id', self.lease_id, '--outcome', outcome])
         finally:
             self.lease_id = ''
+
+    def suspend(self, outcome: str = 'suspended') -> bool:
+        """Release this task's slot so a GPU window can drain and park the model."""
+        if not self.lease_id:
+            return False
+        lease_id, self.lease_id = self.lease_id, ''
+        data = _client(['release', '--lease-id', lease_id, '--outcome', outcome])
+        if data.get('released') is True or data.get('state') == 'released':
+            return True
+        raise AdmissionError(
+            f"could not suspend admission slot: {data.get('reason') or data.get('error') or 'unknown'}")
+
+    def resume(self, wait_s: float = 90.0) -> None:
+        """Re-acquire this task's slot after the GPU window restored the model.
+
+        A released request_id stays in the sidecar's idempotency table, so the
+        fresh reservation uses a bounded derived id.
+        """
+        if self.lease_id:
+            return
+        self.resumed += 1
+        fresh = acquire(f"{self.request_id[:100]}:r{self.resumed}", self.model,
+                        self.max_tokens, deadline_s=self.deadline_s,
+                        wait_s=wait_s, priority=self.priority)
+        self.lease_id = fresh.lease_id
+
+
+@contextmanager
+def gpu_slot(lease: Lease | None, *, wait_s: float = 90.0):
+    """Suspend the controller's admission slot around a GPU media operation.
+
+    The GPU window owner (llm-render-switcher) requires zero active admission leases
+    to pause the gate and idle-stop the resident model.  The worker is blocked
+    on the media request while that happens; its slot is re-acquired with the
+    same model and limits once the window has restored the resident.
+    """
+    if lease is None or not lease.lease_id:
+        yield
+        return
+    lease.suspend()
+    failed = False
+    try:
+        yield
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            lease.resume(wait_s=wait_s)
+        except Exception as exc:
+            if not failed:
+                raise AdmissionError(
+                    "admission slot could not be re-acquired after the GPU op: "
+                    f"{exc}") from exc
 
 
 def acquire(request_id: str, model: str, max_tokens: int, deadline_s: int = 600,
@@ -153,7 +212,9 @@ def acquire(request_id: str, model: str, max_tokens: int, deadline_s: int = 600,
                         '--max-tokens', str(max_tokens)], timeout=30)
         decision = data.get('decision')
         if decision == 'admitted' and data.get('lease_id'):
-            return Lease(str(data['lease_id']), request_id, model, 'admitted')
+            return Lease(str(data['lease_id']), request_id, model, 'admitted',
+                         max_tokens=max_tokens, deadline_s=deadline_s,
+                         priority=priority)
         if decision == 'queued':
             retry = data.get('retry_after_ms')
             delay = 0.25 if retry is None else max(0.05, min(2.0, float(retry) / 1000.0))

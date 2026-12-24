@@ -1,4 +1,4 @@
-"""Independent deterministic watchdog for Hybrid Agent Lab runs.
+"""Independent deterministic watchdog for Cloud Control runs.
 
 Runs as a separate pilot-owned process (started by the launcher, stopped on
 clean exit) so monitoring survives supervisor death. It consumes no model and

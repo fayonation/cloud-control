@@ -16,15 +16,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hybrid_pilot import cli, controller, media_gate, paths
-from hybrid_pilot.ledger import LedgerStore, record_artifact
-from hybrid_pilot.paths import write_json_private
-from hybrid_pilot.snapshot import sha256_file
+from cloud_control import cli, controller, media_gate, paths
+from cloud_control.ledger import LedgerStore, record_artifact
+from cloud_control.paths import write_json_private
+from cloud_control.snapshot import sha256_file
 
 TMP_BASE = Path(os.environ.get(
     "HYBRID_TEST_TMP",
     "/tmp/opencode" if Path("/tmp/opencode").is_dir() else tempfile.gettempdir(),
-)) / "hybrid-agent-lab-tests"
+)) / "cloud-control-tests"
 TMP_BASE.mkdir(parents=True, exist_ok=True)
 
 FAKE_MP4 = b"\x00\x00\x00\x18ftypmp42" + b"0" * 64
@@ -235,7 +235,7 @@ class TrustedIssuanceFlow(MediaFlowBase):
         args = parser.parse_args(["select-media", "--run-id", "hy-x", "--task-id", "T-001"])
         self.assertEqual(args.func, cli.cmd_select_media)
         # No issuance/selection tool is exposed through cloud planner MCP.
-        import hybrid_pilot.mcp_server as mcp
+        import cloud_control.mcp_server as mcp
         names = {t["name"] for t in mcp.TOOLS}
         self.assertEqual(names, {"status", "add_task", "delegate", "check", "close"})
 

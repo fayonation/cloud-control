@@ -1,8 +1,8 @@
-"""Managed local rendering access for Hybrid Agent Lab runs.
+"""Managed local rendering access for Cloud Control runs.
 
 Rendering in this lab means the managed local Studio route only: engines
 (ComfyUI/Maestro) are launched and observed exclusively through
-`visual-ai-control`, never through direct engine ports or ad-hoc processes.
+`comfy-maestro-control`, never through direct engine ports or ad-hoc processes.
 
 This module provides:
 - `job_requires_rendering`: derive whether a job needs rendering (explicit
@@ -24,8 +24,8 @@ from pathlib import Path
 from . import paths
 from .paths import ensure_private_dir, now_iso
 
-VISUAL_AI_CONTROL = paths.HOME / ".local" / "bin" / "visual-ai-control"
-VISUAL_AI_MODULE = paths.HOME / ".local" / "bin" / "visual_ai_control.py"
+VISUAL_AI_CONTROL = paths.HOME / ".local" / "bin" / "comfy-maestro-control"
+VISUAL_AI_MODULE = paths.HOME / ".local" / "bin" / "comfy_maestro_control.py"
 PROBE_TIMEOUT_S = 20.0
 VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv", ".mov", ".avi"}
 
@@ -65,7 +65,7 @@ def probe(start_if_down: bool = False, timeout_s: float = PROBE_TIMEOUT_S) -> di
             "ok": False,
             "state": "route_missing",
             "engines": {},
-            "remedy": "managed render route missing: install visual-ai-control (+ visual_ai_control.py) in ~/.local/bin",
+            "remedy": "managed render route missing: install comfy-maestro-control (+ comfy_maestro_control.py) in ~/.local/bin",
         }
     try:
         cp = subprocess.run(
@@ -75,13 +75,13 @@ def probe(start_if_down: bool = False, timeout_s: float = PROBE_TIMEOUT_S) -> di
             timeout=timeout_s,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "state": "probe_failed", "engines": {}, "remedy": f"visual-ai-control status probe failed: {type(exc).__name__}"}
+        return {"ok": False, "state": "probe_failed", "engines": {}, "remedy": f"comfy-maestro-control status probe failed: {type(exc).__name__}"}
     if cp.returncode != 0:
-        return {"ok": False, "state": "probe_failed", "engines": {}, "remedy": "visual-ai-control status exited non-zero; inspect the lifecycle controller"}
+        return {"ok": False, "state": "probe_failed", "engines": {}, "remedy": "comfy-maestro-control status exited non-zero; inspect the lifecycle controller"}
     try:
         data = json.loads(cp.stdout or "{}")
     except ValueError:
-        return {"ok": False, "state": "probe_failed", "engines": {}, "remedy": "visual-ai-control status did not return JSON"}
+        return {"ok": False, "state": "probe_failed", "engines": {}, "remedy": "comfy-maestro-control status did not return JSON"}
     engines = data.get("engines") if isinstance(data, dict) else None
     if not isinstance(engines,dict) or not isinstance(engines.get("comfy"),dict):
         return {"ok":False,"state":"probe_failed","remedy":"Missing ComfyUI status"}
@@ -114,7 +114,7 @@ def probe(start_if_down: bool = False, timeout_s: float = PROBE_TIMEOUT_S) -> di
             "state": "down",
             "engines": brief,
             "automatic_stop_supported": engines["comfy"].get("automatic_stop_supported") is True,
-            "remedy": "ComfyUI is not managed, ready and idle; verify visual-ai-control status",
+            "remedy": "ComfyUI is not managed, ready and idle; verify comfy-maestro-control status",
         }
     # Authorized bounded recovery: ask the conservative lifecycle controller.
     try:

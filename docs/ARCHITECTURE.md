@@ -1,6 +1,6 @@
 # Architecture and safety model
 
-Hybrid Agent Lab is a small, reversible orchestration pilot for a single workstation.
+Cloud Control is a small, reversible orchestration pilot for a single workstation.
 A cheap cloud orchestrator (MiMo or Hy4 via OpenCode Go) plans bounded tasks through
 a sanitized local MCP boundary; local Qwen4 Basalt NVFP4 (default
 `qwen4-35b-a3b-nvfp4-basalt-ram`; visual reviewer uses balanced
@@ -10,9 +10,9 @@ gates, local model admission and a Night Shift-style long-session supervisor.
 
 ## Flow
 
-1. `bin/hybrid run --target <workspace> --prompt "<goal>"` creates a private run under
+1. `bin/cloud-control run --target <workspace> --prompt "<goal>"` creates a private run under
    `runs/<run-id>/` and launches a scoped OpenCode orchestrator session with only
-   `hybrid` MCP tools (`status`, `add_task`, `delegate`, `check`, `close`).
+   `cloud_control` MCP tools (`status`, `add_task`, `delegate`, `check`, `close`).
 2. The supervisor loop launches bounded cloud orchestrator segments until all tasks are
    completed, only blocked/needs_approval work remains, a cap/deadline/STOP is reached or
    two no-progress segments occur. Between segments it requeues interrupted running tasks,
@@ -71,8 +71,8 @@ gates, local model admission and a Night Shift-style long-session supervisor.
 
 - `.opencode/` — scoped agents, command, guard plugin
 - `config/` — role routing and budget templates (no secrets)
-- `src/hybrid_pilot/` — controller, ledger, validator, resources, visual, MCP
-- `scripts/hybrid_mcp.py`, `bin/hybrid` — entry points
+- `src/cloud_control/` — controller, ledger, validator, resources, visual, MCP
+- `scripts/cloud_control_mcp.py`, `bin/cloud-control` — entry points
 - `skill/SKILL.md` — shared cross-harness natural-language trigger
 - `tests/` — stdlib unit/negative/recovery tests
 - `runs/` — private local run data (git-ignored)

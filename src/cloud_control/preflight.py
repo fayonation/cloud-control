@@ -1,4 +1,4 @@
-"""Mandatory deterministic preflight for Hybrid Agent Lab runs.
+"""Mandatory deterministic preflight for Cloud Control runs.
 
 Before any autonomous run consumes cloud orchestration attempts, verify every
 capability the specific job requires — with real, bounded probes, not config
@@ -41,10 +41,10 @@ def _run(argv: list[str], timeout: float = 20.0) -> tuple[int, str, str]:
 
 
 def check_launcher() -> dict:
-    launcher = PILOT_ROOT / "bin" / "hybrid"
+    launcher = PILOT_ROOT / "bin" / "cloud-control"
     if not launcher.is_file():
-        return _item("launcher", BLOCKED, "bin/hybrid missing", "restore the lab launcher from the repository")
-    rc, out, err = _run(["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, %r); import hybrid_pilot.cli" % str(PILOT_ROOT / "src")], timeout=20)
+        return _item("launcher", BLOCKED, "bin/cloud-control missing", "restore the lab launcher from the repository")
+    rc, out, err = _run(["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, %r); import cloud_control.cli" % str(PILOT_ROOT / "src")], timeout=20)
     if rc != 0:
         return _item("launcher", BLOCKED, f"controller import failed: {(err or out).strip()[-200:]}", "fix the controller package import")
     return _item("launcher", PASS, "launcher and controller import cleanly")
@@ -97,7 +97,7 @@ def check_workspace(target: Path) -> dict:
         pass
     if not os.access(target, os.W_OK | os.X_OK):
         return _item("workspace", BLOCKED, f"target not writable: {target}", "fix workspace permissions")
-    probe = target / ".hybrid-preflight-probe"
+    probe = target / ".cloud-control-preflight-probe"
     try:
         probe.write_text("ok", encoding="utf-8")
         probe.unlink()
@@ -163,7 +163,10 @@ def check_admission_gate(meta: dict, recover: bool = True) -> dict:
         return _item("admission_gate", PASS, "admission gate running")
     reason = str(data.get("reason") or "")
     run_id = str(meta.get("run_id") or "")
-    pilot_owned = run_id and reason in (f"hybrid-handoff:{run_id}",f"hybrid-restore:{run_id}")
+    pilot_owned = run_id and reason in (f"cloud-control-handoff:{run_id}",
+                                        f"cloud-control-restore:{run_id}",
+                                        f"hybrid-handoff:{run_id}",
+                                        f"hybrid-restore:{run_id}")
     if pilot_owned and recover:
         if handoff.resume_admission():
             telemetry.append_metric(
@@ -268,8 +271,8 @@ def check_services(meta: dict) -> dict:
         problems.append("opencode binary missing")
     if not paths.LOCAL_KEY_PATH.is_file():
         problems.append("local gateway key missing")
-    if not (PILOT_ROOT / ".opencode" / "plugins" / "hybrid-guard.ts").is_file():
-        problems.append("hybrid-guard plugin missing")
+    if not (PILOT_ROOT / ".opencode" / "plugins" / "cloud-control-guard.ts").is_file():
+        problems.append("cloud-control-guard plugin missing")
     if not BWRAP.is_file():
         problems.append("bwrap missing (worker isolation)")
     else:
@@ -328,7 +331,7 @@ def check_rendering(meta: dict, prompt: str | None, requires: bool, recover: boo
             "rendering",
             BLOCKED,
             f"managed render engines not ready after managed start attempt: {result.get('remedy')}",
-            "retry preflight; if engines stay down, inspect visual-ai-control before the run",
+            "retry preflight; if engines stay down, inspect comfy-maestro-control before the run",
         )
     return _item("rendering", BLOCKED, str(result.get("remedy") or result.get("state")), "fix the managed render route before a rendering job")
 
@@ -354,7 +357,7 @@ def check_job_profile(meta: dict, prompt: str | None, requires_rendering: bool, 
             "job_profile",
             RECOVERABLE,
             "no run context: job profile not evaluated",
-            "run `hybrid run` (or pass --run-id) to evaluate the actual job profile and caps",
+            "run `cloud-control run` (or pass --run-id) to evaluate the actual job profile and caps",
         )
     problems = []
     attempts = caps.get("cloud_attempts")
@@ -411,7 +414,7 @@ def check_limits(meta: dict, standalone: bool = False) -> dict:
             "limits",
             RECOVERABLE,
             "no run context: caps not evaluated",
-            "run `hybrid run` (or pass --run-id) to evaluate the actual budget caps and deadline",
+            "run `cloud-control run` (or pass --run-id) to evaluate the actual budget caps and deadline",
         )
     deadline = budget.deadline_from_meta(meta)
     remaining = round(deadline - time.time(), 1) if deadline else None

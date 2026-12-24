@@ -42,6 +42,8 @@ models = ["qwen"]
 review_model = "qwen"
 note = "Routine tasks, UI, tests, docs; requires the owner to load Qwen4 through existing infrastructure."
 
+# 'hybrid' = mixed-model routing (Qwen4 + DeepSeek); name predates and is unrelated
+# to the old Hybrid Agent Lab repo (renamed Cloud Control, 2026-12-24).
 [profiles.hybrid]
 models = ["qwen", "deepseek"]
 escalation = "deepseek"

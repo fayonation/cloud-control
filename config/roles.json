@@ -3,7 +3,7 @@
  "note": "Role-to-model routing contract. No credentials. Local resident-bound IDs fail closed if the wrong local model is loaded. Default local Qwen4 is Basalt NVFP4; old Strata is fallback only.",
  "cloud": {
   "mimo": {
-   "agent": "hybrid-mimo",
+   "agent": "cloud-mimo",
    "provider": "opencode-go",
    "model": "mimo-v2.6-flash",
    "route": "opencode-go/mimo-v2.6-flash",
@@ -11,7 +11,7 @@
    "live_verified": false
   },
   "hy4": {
-   "agent": "hybrid-hy4",
+   "agent": "cloud-hy4",
    "provider": "opencode-go",
    "model": "hy4-flash",
    "route": "opencode-go/hy4-flash",

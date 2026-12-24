@@ -221,7 +221,7 @@ def render_summary_md(summary: dict) -> str:
     local = m["local"]
     budget = summary["budget"]["checks"]
     lines = [
-        f"# Hybrid Agent Lab run {summary['run_id']}",
+        f"# Cloud Control run {summary['run_id']}",
         "",
         f"- Status: **{summary['status']}**",
         f"- Orchestrator: `{summary.get('orchestrator', {}).get('route')}`",

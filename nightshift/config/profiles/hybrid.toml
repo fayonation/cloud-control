@@ -1,5 +1,7 @@
 # Hybrid profile: Qwen4 routine, DeepSeek for architecture, bugs and repeated failure.
 # Sequential routing only; both models must not be resident at once.
+# Name note: 'hybrid' here means mixed-model routing (Qwen4 + DeepSeek). It predates
+# and is unrelated to the old Hybrid Agent Lab repo, renamed Cloud Control on 2026-12-24.
 [profile]
 name = "hybrid"
 models = ["qwen", "deepseek"]

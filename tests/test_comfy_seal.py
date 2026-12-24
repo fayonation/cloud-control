@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 
 FIXTURE = Path("/fixture/test_stop_engine.py")
-CONTROL = Path.home() / ".local/bin/visual_ai_control.py"
+CONTROL = Path.home() / ".local/bin/comfy_maestro_control.py"
 
 
 def load(name, path):
@@ -28,7 +28,7 @@ class SealTests(unittest.TestCase):
     def test_real_adapter_quiesces_then_aborts_without_whole_process_proof(self):
         root = Path.home() / "ai-workspace/apps/visual-ai/ComfyUI"
         with patch.dict(sys.modules), patch.object(sys, "path", sys.path.copy()):
-            control = load("visual_ai_control", CONTROL)
+            control = load("comfy_maestro_control", CONTROL)
             fake = load("fixture_stop", FIXTURE)
             sys.path.insert(0, str(root))
             from app import shutdown_admission as sa
@@ -98,7 +98,7 @@ class SealTests(unittest.TestCase):
     def test_unknown_thread_aborts_without_signal(self):
         root = Path.home() / "ai-workspace/apps/visual-ai/ComfyUI"
         with patch.dict(sys.modules), patch.object(sys, "path", sys.path.copy()):
-            control = load("visual_ai_control", CONTROL)
+            control = load("comfy_maestro_control", CONTROL)
             fake = load("fixture_stop", FIXTURE)
             sys.path.insert(0, str(root))
             from app import shutdown_admission as sa
@@ -155,7 +155,7 @@ class SealTests(unittest.TestCase):
 
     def test_activity_after_seal_aborts_before_signal(self):
         with patch.dict(sys.modules), patch.object(sys, "path", sys.path.copy()):
-            control = load("visual_ai_control", CONTROL)
+            control = load("comfy_maestro_control", CONTROL)
             fake = load("fixture_stop", FIXTURE)
         self.assertIs(fake.c, control)
 

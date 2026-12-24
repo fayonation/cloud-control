@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from hybrid_pilot import budget, controller, handoff, ledger as ledger_mod, opencode_runtime, paths, report, resources, telemetry
+from cloud_control import budget, controller, handoff, ledger as ledger_mod, opencode_runtime, paths, report, resources, telemetry
 
 import tempfile
 TMP_BASE = Path(
@@ -21,7 +21,7 @@ TMP_BASE = Path(
         "HYBRID_TEST_TMP",
         "/tmp/opencode" if Path("/tmp/opencode").is_dir() else tempfile.gettempdir(),
     )
-) / "hybrid-agent-lab-tests"
+) / "cloud-control-tests"
 TMP_BASE.mkdir(parents=True, exist_ok=True)
 
 
@@ -222,26 +222,38 @@ class ResourceTests(TempEnvMixin, unittest.TestCase):
         run_dir, meta = controller.create_run(self.target, "test")
         cap = {"gpu": {"free_mib": 14000}, "ram": {"available_mib": 50000}, "admission": {}, "residents": []}
         probe_ok = {"ok": True, "probe": "inference", "model": "qwen4-35b-a3b-nvfp4-basalt-ram"}
-        with mock.patch.object(resources, "local_model_capacity", side_effect=[cap,cap,cap,dict(cap,residents=[dict(id="qwen4-35b-a3b-nvfp4-basalt-ram",health=True,state="active")]),cap]), \
+        state = {"ids": []}
+        import sys as _sys
+        _sys.path.insert(0, str(paths.HOME / ".agents" / "scripts" / "llm-render-switcher"))
+        import gpu_window as gw
+
+        def residents_cap():
+            return dict(cap, residents=[dict(id=i, health=True, state="active") for i in state["ids"]])
+
+        def fake_swap(target, reason, **kw):
+            state["ids"] = [target]
+            return {"ok": True, "changed": True, "before": [], "after": [target]}
+
+        with mock.patch.object(resources, "local_model_capacity", side_effect=residents_cap), \
              mock.patch.object(resources, "admission_status", return_value={"paused": False, "active_slots": 0, "queue": 0}), \
-             mock.patch.object(resources, "resident_ids", side_effect=[[], ["qwen4-35b-a3b-nvfp4-basalt-ram"]]), \
+             mock.patch.object(resources, "resident_ids", side_effect=lambda: list(state["ids"])), \
              mock.patch.object(handoff, "probe_model", return_value=probe_ok), \
              mock.patch.object(resources, "write_owned") as wo, \
-             mock.patch.object(resources, "_run", return_value=(0, "ok", "")) as run:
+             mock.patch.object(gw, "swap", side_effect=fake_swap) as swap:
             res = resources.ensure_role_ready(run_dir, meta["run_id"], "qwen4-worker")
         self.assertTrue(res["ok"])
         self.assertTrue(res["switched"])
-        run.assert_called_once()
+        swap.assert_called_once()
         wo.assert_called_once()
-        with mock.patch.object(resources, "local_model_capacity", return_value=cap), \
+        with mock.patch.object(resources, "local_model_capacity", side_effect=residents_cap), \
              mock.patch.object(resources, "admission_status", return_value={"paused": False, "active_slots": 0, "queue": 0}), \
-             mock.patch.object(resources, "resident_ids", return_value=["qwen4-35b-a3b-nvfp4-basalt-ram"]), \
+             mock.patch.object(resources, "resident_ids", side_effect=lambda: list(state["ids"])), \
              mock.patch.object(handoff, "probe_model", return_value=probe_ok), \
-             mock.patch.object(resources, "_run") as run:
+             mock.patch.object(gw, "swap") as swap2:
             res2 = resources.ensure_role_ready(run_dir, meta["run_id"], "qwen4-worker")
         self.assertTrue(res2["ok"])
         self.assertFalse(res2["switched"])
-        run.assert_not_called()
+        swap2.assert_not_called()
 
 
 class ControllerTests(TempEnvMixin, unittest.TestCase):
@@ -474,15 +486,15 @@ class ControllerTests(TempEnvMixin, unittest.TestCase):
         specs = [{"id": "T-001", "goal": "x", "acceptance": "y", "commands": ["true"], "role": "qwen4-worker"}]
         run_dir, meta = controller.create_run(self.target, "test", task_specs=specs)
         env = os.environ.copy()
-        env["HYBRID_RUN_DIR"] = str(run_dir)
-        env["HYBRID_RUN_ID"] = meta["run_id"]
+        env["CLOUD_CONTROL_RUN_DIR"] = str(run_dir)
+        env["CLOUD_CONTROL_RUN_ID"] = meta["run_id"]
         msgs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "status", "arguments": {}}},
         ]
         cp = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "scripts" / "hybrid_mcp.py")],
+            [sys.executable, "-B", str(ROOT / "scripts" / "cloud_control_mcp.py")],
             input="\n".join(json.dumps(m) for m in msgs) + "\n",
             capture_output=True,
             text=True,
@@ -492,7 +504,7 @@ class ControllerTests(TempEnvMixin, unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr)
         replies = [json.loads(line) for line in cp.stdout.splitlines() if line.strip()]
         self.assertEqual(len(replies), 3)
-        self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "hybrid")
+        self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "cloud_control")
         names = [t["name"] for t in replies[1]["result"]["tools"]]
         self.assertEqual(names, ["status", "add_task", "delegate", "check", "close"])
         status_payload = json.loads(replies[2]["result"]["content"][0]["text"])
@@ -504,14 +516,14 @@ class ControllerTests(TempEnvMixin, unittest.TestCase):
         target = Path(self.tmp.name) / "separate"
         target.mkdir()
         cp = subprocess.run(
-            [str(ROOT / "bin" / "hybrid"), "run", "--target", str(target), "--dry-run"],
+            [str(ROOT / "bin" / "cloud-control"), "run", "--target", str(target), "--dry-run"],
             cwd=str(target),
             capture_output=True,
             text=True,
             timeout=20,
         )
         self.assertEqual(cp.returncode, 0, cp.stderr)
-        self.assertIn("Team: hybrid-agent-lab", cp.stdout)
+        self.assertIn("Team: cloud-control", cp.stdout)
         self.assertIn("Run ID:", cp.stdout)
         self.assertIn("Budget:", cp.stdout)
         self.assertIn(f"Target: {target}", cp.stdout)

@@ -137,7 +137,7 @@ def reference_facts():
 def main():
     video = probe(HOME / ".local/bin/ai-video", "--list")
     cap = probe("local-model", "capacity", "--json")
-    admission = probe("local-admit-client", "capacity")
+    admission = probe("gatekeeper-client", "capacity")
     result = {
         "scope": "diagnostics only; no render or release permission",
         "production_default": video.get("production_default") if video.get("ok") else "unknown",

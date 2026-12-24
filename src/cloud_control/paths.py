@@ -11,14 +11,14 @@ PILOT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = PILOT_ROOT / "config"
 OPENCODE_DIR = PILOT_ROOT / ".opencode"
 SCRIPTS_DIR = PILOT_ROOT / "scripts"
-RUNS_DIR = Path(os.environ.get("HYBRID_RUNS_DIR", str(PILOT_ROOT / "runs")))
-SCRATCH_ROOT = Path(os.environ.get("HYBRID_SCRATCH", "/tmp/opencode" if Path("/tmp/opencode").is_dir() else tempfile.gettempdir()))
+RUNS_DIR = Path(os.environ.get("CLOUD_CONTROL_RUNS_DIR", str(PILOT_ROOT / "runs")))
+SCRATCH_ROOT = Path(os.environ.get("CLOUD_CONTROL_SCRATCH", "/tmp/opencode" if Path("/tmp/opencode").is_dir() else tempfile.gettempdir()))
 
 HOME = Path.home()
 OPENCODE_BIN = HOME / ".opencode" / "bin" / "opencode"
 LOCAL_KEY_PATH = HOME / ".local" / "share" / "bifrost-local" / "app-keys" / "opencode-local-llama.key"
 LOCAL_MODEL_BIN = HOME / ".local" / "bin" / "local-model"
-LOCAL_ADMIT_BIN = HOME / ".local" / "bin" / "local-admit-client"
+LOCAL_ADMIT_BIN = HOME / ".local" / "bin" / "gatekeeper-client"
 LOCAL_MODEL_STATE = HOME / ".local" / "state" / "local-model" / "dsh-models.json"
 OPENCODE_DATA_HOME = HOME / ".local" / "share"
 
@@ -104,7 +104,7 @@ def resolve_run_dir(run_id: str | None) -> Path:
         if not (d / "run.json").is_file():
             raise FileNotFoundError(f"run not found: {run_id}")
         return d
-    env = os.environ.get("HYBRID_RUN_ID")
+    env = os.environ.get("CLOUD_CONTROL_RUN_ID")
     if env:
         d = RUNS_DIR / env
         if (d / "run.json").is_file():

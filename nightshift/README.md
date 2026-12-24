@@ -6,7 +6,7 @@ controller-owned state, checkpoints, deadlines, acceptance checks, optional
 media approval/review and a conversational `nightshift` skill.
 
 **Modes in this repository**
-- **Hybrid Agent Lab** (`../bin/hybrid`, shared skill `hybrid-agent-lab`) — cloud
+- **Cloud Control** (`../bin/cloud-control`, shared skill `cloud-control`) — cloud
   orchestrator + local workers, short trials or supervised long sessions with `--hours`.
 - **Night Shift** (`./bin/nightshift`, shared skill `nightshift`, this folder) —
   isolated controller with its own workspace copy, offline/Pi/OpenCode harnesses,
@@ -16,7 +16,7 @@ media approval/review and a conversational `nightshift` skill.
 
 **Launchers**
 ```sh
-# from the repo root: hybrid-agent-lab/bin/nightshift
+# from the repo root: cloud-control/bin/nightshift
 # or via shared skill symlink:
 "$HOME/.agents/skills/nightshift/nightshift" --help
 ```

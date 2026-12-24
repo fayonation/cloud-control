@@ -1,4 +1,4 @@
-"""Global infrastructure circuit breakers for Hybrid Agent Lab runs.
+"""Global infrastructure circuit breakers for Cloud Control runs.
 
 Infrastructure failures (wrong resident model, admission contention, gateway
 or engine unavailability, missing render access) are shared problems: retrying

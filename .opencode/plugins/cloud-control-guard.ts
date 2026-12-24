@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
-// Hybrid Agent Lab guard plugin (pilot-owned).
+// Cloud Control guard plugin (pilot-owned).
 // Blocks outgoing model requests when a run is STOPped/PAUSEd or when the
 // cloud attempt cap is reached. Counts cloud provider requests in a local
 // JSONL file without recording prompts or content. Never throws outside hooks.
@@ -24,11 +24,11 @@ function lineCount(path: string): number {
 }
 
 export default Plugin.define({
-  id: "hybrid-guard",
+  id: "cloud-control-guard",
   async setup(ctx: any) {
-    const runDir = process.env.HYBRID_RUN_DIR
+    const runDir = process.env.CLOUD_CONTROL_RUN_DIR
     if (!runDir) return () => {}
-    const role = process.env.HYBRID_SESSION_ROLE || "unknown"
+    const role = process.env.CLOUD_CONTROL_SESSION_ROLE || "unknown"
     const budgetDir = join(runDir, "budget")
     try {
       mkdirSync(budgetDir, { recursive: true, mode: 0o700 })
@@ -39,7 +39,7 @@ export default Plugin.define({
       const pause = existsSync(join(runDir, "PAUSE"))
       if (stop || pause) {
         throw new Error(
-          `hybrid-guard: run ${stop ? "stopped" : "paused"}; no further model requests allowed`,
+          `cloud-control-guard: run ${stop ? "stopped" : "paused"}; no further model requests allowed`,
         )
       }
       if (role === "cloud") {
@@ -47,7 +47,7 @@ export default Plugin.define({
         const counter = join(budgetDir, "cloud_attempts.jsonl")
         const count = lineCount(counter)
         if (existsSync(capPath) && count >= readCap(capPath)) {
-          throw new Error("hybrid-guard: cloud attempt cap reached; run paused for approval")
+          throw new Error("cloud-control-guard: cloud attempt cap reached; run paused for approval")
         }
         try {
           appendFileSync(

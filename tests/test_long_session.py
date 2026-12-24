@@ -14,9 +14,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from hybrid_pilot import budget, controller, opencode_runtime, paths, resources, snapshot, telemetry, visual, watchdog
+from cloud_control import budget, controller, opencode_runtime, paths, resources, snapshot, telemetry, visual, watchdog
 
-TMP_BASE = Path(os.environ.get("HYBRID_TEST_TMP", "/tmp/opencode" if Path("/tmp/opencode").is_dir() else tempfile.gettempdir())) / "hybrid-agent-lab-tests"
+TMP_BASE = Path(os.environ.get("HYBRID_TEST_TMP", "/tmp/opencode" if Path("/tmp/opencode").is_dir() else tempfile.gettempdir())) / "cloud-control-tests"
 TMP_BASE.mkdir(parents=True, exist_ok=True)
 
 
@@ -153,7 +153,7 @@ class DeadlineAndProfileTests(TempEnvMixin, unittest.TestCase):
         self.assertEqual(long["run_disk_mb"], 2048)
 
     def test_cli_dry_run_hours_profiles_and_bounds(self):
-        bin_path = str(ROOT / "bin" / "hybrid")
+        bin_path = str(ROOT / "bin" / "cloud-control")
         cp = subprocess.run([bin_path, "run", "--target", str(self.target), "--dry-run"], capture_output=True, text=True, timeout=20)
         self.assertEqual(cp.returncode, 0, cp.stderr)
         self.assertIn("Budget profile: first_trial", cp.stdout)
@@ -239,7 +239,7 @@ class SupervisorTests(TempEnvMixin, unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(len(prompts), 2)
         self.assertEqual(prompts[0], "Original task")
-        self.assertIn("Continue this Hybrid Agent Lab long-session run", prompts[1])
+        self.assertIn("Continue this Cloud Control long-session run", prompts[1])
         self.assertIn("Checkpoint JSON:", prompts[1])
         self.assertEqual(worker_calls, ["T-001", "T-002"])
         final_meta = json.loads((run_dir / "run.json").read_text())
@@ -468,8 +468,8 @@ class InspectionTests(TempEnvMixin, unittest.TestCase):
         run_dir, meta = controller.create_run(self.target, "SECRET_PROMPT_ALPHA")
         (self.target / "a.txt").write_text("two\n")
         env = os.environ.copy()
-        env["HYBRID_RUNS_DIR"] = str(self.runs)
-        bin_path = str(ROOT / "bin" / "hybrid")
+        env["CLOUD_CONTROL_RUNS_DIR"] = str(self.runs)
+        bin_path = str(ROOT / "bin" / "cloud-control")
         cp = subprocess.run([bin_path, "list"], capture_output=True, text=True, env=env, timeout=20)
         self.assertEqual(cp.returncode, 0, cp.stderr)
         rows = json.loads(cp.stdout)

@@ -272,11 +272,11 @@ def _cloud_env(run_dir: Path, run_id: str, target: Path) -> dict:
         "XDG_STATE_HOME": str(run_dir / "xdg-state"),
         "XDG_CACHE_HOME": str(run_dir / "xdg-cache"),
         "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"),
-        "HYBRID_RUN_ID": run_id,
-        "HYBRID_RUN_DIR": str(run_dir),
-        "HYBRID_TARGET": str(target),
-        "HYBRID_PILOT_ROOT": str(PILOT_ROOT),
-        "HYBRID_SESSION_ROLE": "cloud",
+        "CLOUD_CONTROL_RUN_ID": run_id,
+        "CLOUD_CONTROL_RUN_DIR": str(run_dir),
+        "CLOUD_CONTROL_TARGET": str(target),
+        "CLOUD_CONTROL_ROOT": str(PILOT_ROOT),
+        "CLOUD_CONTROL_SESSION_ROLE": "cloud",
     }
 
 
@@ -289,7 +289,7 @@ def launch_cloud(run_dir: Path, prompt: str, orchestrator: str | None = None) ->
         meta = update_run(run_dir, lambda m: m.__setitem__("orchestrator", orch))
     rid = meta["run_id"]
     target = Path(meta["target_path"])
-    cloud_cwd = paths.SCRATCH_ROOT / "hybrid-cloud-cwd"
+    cloud_cwd = paths.SCRATCH_ROOT / "cloud-control-cwd"
     ensure_private_dir(cloud_cwd)
     ensure_private_dir(run_dir / "xdg")
     ensure_private_dir(run_dir / "xdg-state")
@@ -318,7 +318,7 @@ def launch_cloud(run_dir: Path, prompt: str, orchestrator: str | None = None) ->
         "json",
         "--archived",
         "--title",
-        f"hybrid-{rid}",
+        f"cloud-control-{rid}",
         prompt,
     ]
     out_fd = os.open(raw_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -874,7 +874,7 @@ def _continuation_prompt(run_dir: Path, meta: dict) -> str:
     if deadline is not None:
         remaining = max(0, int(deadline - time.time()))
     parts = [
-        "Continue this Hybrid Agent Lab long-session run from the local checkpoint below.",
+        "Continue this Cloud Control long-session run from the local checkpoint below.",
         "Call status first. Delegate queued tasks (including retryable failed tasks) and check/close review tasks. Use dependencies for staged work.",
         "Do not replay completed tasks. Never ask for raw files, logs, absolute paths, secrets or media.",
     ]
@@ -949,7 +949,7 @@ def _pid_alive_and_owned(pid: int, run_id: str) -> bool:
         cmd = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode("utf-8", "replace")
     except (OSError, ValueError):
         return False
-    return "watchdog" in cmd and str(run_id) in cmd and "hybrid" in cmd.lower()
+    return "watchdog" in cmd and str(run_id) in cmd and "cloud-control" in cmd.lower()
 
 
 def _start_watchdog(run_dir: Path) -> bool:
@@ -969,7 +969,7 @@ def _start_watchdog(run_dir: Path) -> bool:
         return False
     try:
         proc = subprocess.Popen(
-            [sys.executable, str(PILOT_ROOT / "bin" / "hybrid"), "watchdog", "--run-id", run_id],
+            [sys.executable, str(PILOT_ROOT / "bin" / "cloud-control"), "watchdog", "--run-id", run_id],
             stdout=fd,
             stderr=fd,
             stdin=subprocess.DEVNULL,
@@ -1614,7 +1614,7 @@ def _worker_prompt(run_id: str, task: dict, host_access: bool = False) -> str:
             "verify what exists and return ONLY the corrected JSON report."
         )
     return (
-        f"Hybrid Agent Lab task {task['id']} (run {run_id}).\n\n"
+        f"Cloud Control task {task['id']} (run {run_id}).\n\n"
         f"For your final JSON report, task_id MUST be exactly {json.dumps(task['id'])} — nothing else.\n\n"
         f"Goal: {task['goal']}\n\n"
         f"Acceptance criteria: {task['acceptance']}\n\n"
@@ -1648,14 +1648,14 @@ def _sandbox_args(
     cache_dir = ensure_private_dir(task_dir / "worker-cache")
     key_path = LOCAL_KEY_PATH
     if key_path.is_file() and os.access(key_path, os.R_OK):
-        key_bind = ["--dir", "/run", "--dir", "/run/hybrid", "--ro-bind", str(key_path), "/run/hybrid/local.key"]
+        key_bind = ["--dir", "/run", "--dir", "/run/cloud-control", "--ro-bind", str(key_path), "/run/cloud-control/local.key"]
     else:
         key_bind = []
     render_binds: list[str] = []
     path_extra = ""
     if render_access:
         # Managed local rendering route (R3.5): expose the lifecycle controller
-        # (visual-ai-control) read-only so the worker can drive engines through
+        # (comfy-maestro-control) read-only so the worker can drive engines through
         # it; direct engine ports stay unreachable. No-op when the route is absent.
         render_binds, path_extra = rendering.sandbox_route_args()
     env = {
@@ -1669,10 +1669,10 @@ def _sandbox_args(
         "XDG_DATA_HOME": "/data",
         "XDG_STATE_HOME": "/state",
         "XDG_CACHE_HOME": "/cache",
-        "HYBRID_RUN_ID": run_id,
-        "HYBRID_RUN_DIR": "/control",
-        "HYBRID_PILOT_ROOT": "/pilot",
-        "HYBRID_SESSION_ROLE": role,
+        "CLOUD_CONTROL_RUN_ID": run_id,
+        "CLOUD_CONTROL_RUN_DIR": "/control",
+        "CLOUD_CONTROL_ROOT": "/pilot",
+        "CLOUD_CONTROL_SESSION_ROLE": role,
     }
     host_mounts: list[str] = []
     if host_access:
@@ -1737,7 +1737,7 @@ def _sandbox_args(
         "json",
         "--archived",
         "--title",
-        f"hybrid-worker-{run_id}-{task_id}",
+        f"cloud-control-worker-{run_id}-{task_id}",
     ]
     return cmd, env
 
@@ -1817,15 +1817,15 @@ def run_worker(run_dir: Path, run_meta: dict, task: dict) -> dict:
             "XDG_DATA_HOME": str(data_dir),
             "XDG_STATE_HOME": str(state_dir),
             "XDG_CACHE_HOME": str(cache_dir),
-            "HYBRID_RUN_ID": rid,
-            "HYBRID_RUN_DIR": str(run_dir),
-            "HYBRID_PILOT_ROOT": str(PILOT_ROOT),
-            "HYBRID_SESSION_ROLE": session_role,
+            "CLOUD_CONTROL_RUN_ID": rid,
+            "CLOUD_CONTROL_RUN_DIR": str(run_dir),
+            "CLOUD_CONTROL_ROOT": str(PILOT_ROOT),
+            "CLOUD_CONTROL_SESSION_ROLE": session_role,
             "HYBRID_HOST_ACCESS": "1" if host_access else "0",
         }
         cmd = [
             str(OPENCODE_BIN), "--standalone", "run", "--agent", agent,
-            "--format", "json", "--archived", "--title", f"hybrid-worker-{rid}-{task['id']}",
+            "--format", "json", "--archived", "--title", f"cloud-control-worker-{rid}-{task['id']}",
             prompt,
         ]
         if host_access:
@@ -2771,7 +2771,7 @@ def prepare_resume(run_dir: Path, user_prompt: str | None = None) -> str:
         meta.pop("supervisor_blocker", None)
         write_json_private(run_dir / "run.json", meta)
     prompt = (
-        "Resume this Hybrid Agent Lab run from the local checkpoint below. "
+        "Resume this Cloud Control run from the local checkpoint below. "
         "Call status first. Continue only queued or review tasks. Do not replay completed tasks. "
         "Use dependencies for staged work. "
         "Checkpoint JSON: " + json.dumps(checkpoint, separators=(",", ":")) + "\n"

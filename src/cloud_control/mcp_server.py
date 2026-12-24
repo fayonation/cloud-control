@@ -10,7 +10,7 @@ from . import controller, paths
 TOOLS = [
     {
         "name": "status",
-        "description": "Read the sanitized Hybrid Agent Lab ledger and budget summary for this run.",
+        "description": "Read the sanitized Cloud Control ledger and budget summary for this run.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -64,7 +64,7 @@ TOOLS = [
 
 
 def _run_dir() -> Path:
-    env_dir = __import__("os").environ.get("HYBRID_RUN_DIR")
+    env_dir = __import__("os").environ.get("CLOUD_CONTROL_RUN_DIR")
     if not env_dir:
         raise ValueError("run_dir_missing")
     p = Path(env_dir)
@@ -74,8 +74,8 @@ def _run_dir() -> Path:
 
 
 def _call_tool(name: str, arguments: dict) -> dict:
-    if name.startswith("hybrid_"):
-        name = name[len("hybrid_"):]
+    if name.startswith("cloud_control_"):
+        name = name[len("cloud_control_"):]
     if name not in {"status", "add_task", "delegate", "check", "close"}:
         return {"ok": False, "error": "unknown_tool"}
     run_dir = _run_dir()
@@ -132,7 +132,7 @@ def main() -> int:
                     "result": {
                         "protocolVersion": params.get("protocolVersion") or "2024-11-05",
                         "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {"name": "hybrid", "version": "0.1.0"},
+                        "serverInfo": {"name": "cloud_control", "version": "0.1.0"},
                     },
                 }
             )

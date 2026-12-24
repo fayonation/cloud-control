@@ -35,7 +35,7 @@ def _fmt_cap(value) -> str:
 
 def _resolve_notify_session(flag_value: str | None) -> str | None:
     """Origin-session capture: explicit flag, then env fallbacks."""
-    for candidate in (flag_value, os.environ.get("HYBRID_ORIGIN_SESSION"), os.environ.get("OPENCODE_SESSION_ID")):
+    for candidate in (flag_value, os.environ.get("CLOUD_CONTROL_ORIGIN_SESSION"), os.environ.get("OPENCODE_SESSION_ID")):
         value = str(candidate or "").strip()
         if value.startswith("ses_"):
             return value
@@ -88,15 +88,15 @@ def cmd_run(args) -> int:
         print("error: unknown orchestrator", file=sys.stderr)
         return 2
     prompt = args.prompt or (
-        "Use the hybrid tools to inspect the ledger, delegate every queued task, "
+        "Use the cloud_control tools to inspect the ledger, delegate every queued task, "
         "run checks, and close only passing tasks. Report the final task states briefly."
     )
     if args.dry_run:
         notify_session = _resolve_notify_session(args.notify_session)
         allow_handoff = _resolve_handoff_flag(args, caps)
         requires_render = rendering.job_requires_rendering(prompt, args.requires_rendering)
-        print("Hybrid Agent Lab activation (dry-run)")
-        print("Team: hybrid-agent-lab")
+        print("Cloud Control activation (dry-run)")
+        print("Team: cloud-control")
         print(f"Orchestrator: {args.orchestrator} ({orch_cfg.get('route')})")
         print(f"Run ID: {paths.new_run_id()}")
         print(f"Budget profile: {profile}")
@@ -148,8 +148,8 @@ def cmd_run(args) -> int:
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print("Hybrid Agent Lab activation")
-    print("Team: hybrid-agent-lab")
+    print("Cloud Control activation")
+    print("Team: cloud-control")
     print(f"Orchestrator: {meta['orchestrator']['name']} ({meta['orchestrator']['route']})")
     print(f"Run ID: {meta['run_id']}")
     print(f"Budget profile: {profile}")
@@ -228,14 +228,14 @@ def cmd_resume(args) -> int:
         run_dir = resolve_run_dir(args.run_id)
         if args.dry_run:
             ledger = controller.LedgerStore(run_dir).read()
-            print("Hybrid Agent Lab resume (dry-run)")
+            print("Cloud Control resume (dry-run)")
             print(f"Run ID: {read_json(run_dir / 'run.json', {}).get('run_id')}")
             print("Checkpoint: " + json.dumps(controller.sanitized_checkpoint(ledger), sort_keys=True))
             return 0
         prompt = controller.prepare_resume(run_dir, user_prompt=args.prompt)
-        print("Hybrid Agent Lab resume")
+        print("Cloud Control resume")
         print(f"Run ID: {read_json(run_dir / 'run.json', {}).get('run_id')}")
-        print("Team: hybrid-agent-lab")
+        print("Team: cloud-control")
         sys.stdout.flush()
         result = controller.supervise_run(run_dir, prompt, orchestrator=args.orchestrator)
         print(f"Run status: {result['status']}")
@@ -349,7 +349,7 @@ def cmd_doctor(args) -> int:
         "ffmpeg": Path("/usr/bin/ffmpeg"),
         "ffprobe": Path("/usr/bin/ffprobe"),
         "local-model": paths.LOCAL_MODEL_BIN,
-        "local-admit-client": paths.LOCAL_ADMIT_BIN,
+        "gatekeeper-client": paths.LOCAL_ADMIT_BIN,
         "local_key_file": paths.LOCAL_KEY_PATH,
     }.items():
         checks[name] = {"path": str(path), "exists": path.exists(), "executable": os.access(path, os.X_OK)}
@@ -363,7 +363,7 @@ def cmd_doctor(args) -> int:
             if secret_re.search(text):
                 secret_hits.append(p.name)
     agents = sorted(p.name for p in (OPENCODE_DIR / "agents").glob("*.md"))
-    plugin_ok = (OPENCODE_DIR / "plugins" / "hybrid-guard.ts").exists()
+    plugin_ok = (OPENCODE_DIR / "plugins" / "cloud-control-guard.ts").exists()
     local_list = resources._run([str(paths.LOCAL_MODEL_BIN), "list"], timeout=15)
     local_ids = set()
     for line in (local_list[1] or "").splitlines():
@@ -378,7 +378,7 @@ def cmd_doctor(args) -> int:
             and checks["ffmpeg"]["executable"]
             and checks["ffprobe"]["executable"]
             and checks["local-model"]["executable"]
-            and checks["local-admit-client"]["executable"]
+            and checks["gatekeeper-client"]["executable"]
             and checks["local_key_file"]["exists"]
             and not secret_hits
             and plugin_ok
@@ -387,7 +387,7 @@ def cmd_doctor(args) -> int:
         "pilot_root": str(PILOT_ROOT),
         "checks": checks,
         "agents": agents,
-        "plugin_hybrid_guard": plugin_ok,
+        "plugin_cloud_control_guard": plugin_ok,
         "secret_hits_in_config": secret_hits,
         "roles": {
             "cloud": {k: (v.get("route") if isinstance(v, dict) else None) for k, v in (roles.get("cloud") or {}).items()},
@@ -474,7 +474,7 @@ def cmd_visual_smoke(args) -> int:
         if args.run_id:
             run_dir = resolve_run_dir(args.run_id)
         else:
-            target = Path("/tmp/opencode/hybrid-visual-fixture")
+            target = Path("/tmp/opencode/cloud-control-visual-fixture")
             ensure_private_dir(target)
             run_dir, _ = controller.create_run(target, "synthetic visual and video verification", orchestrator="mimo", caps=budget.load_profile("setup_smoke"))
         meta = read_json(run_dir / "run.json") or {}
@@ -494,7 +494,7 @@ def cmd_visual_smoke(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="hybrid", description="Hybrid Agent Lab pilot controller")
+    p = argparse.ArgumentParser(prog="cloud-control", description="Cloud Control pilot controller")
     sub = p.add_subparsers(dest="command", required=True)
 
     r = sub.add_parser("run", help="start a pilot run against a target workspace")
@@ -512,7 +512,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--local-gpu-seconds", type=float, default=None)
     r.add_argument("--run-id", default=None)
     r.add_argument("--dry-run", action="store_true")
-    r.add_argument("--notify-session", default=None, help="origin OpenCode session id (ses_...) for critical run alerts; env fallbacks HYBRID_ORIGIN_SESSION / OPENCODE_SESSION_ID")
+    r.add_argument("--notify-session", default=None, help="origin OpenCode session id (ses_...) for critical run alerts; env fallbacks CLOUD_CONTROL_ORIGIN_SESSION / OPENCODE_SESSION_ID")
     r.add_argument("--no-watchdog", action="store_true", help="do not start the independent watchdog process")
     r.add_argument("--requires-rendering", action="store_true", default=None, help="declare the job needs managed local rendering (default: detected from the prompt)")
     handoff_group = r.add_mutually_exclusive_group()

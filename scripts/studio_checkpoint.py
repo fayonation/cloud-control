@@ -1,4 +1,4 @@
-"""Local, single-flight Studio checkpoint. Never starts/resumes a Hybrid run."""
+"""Local, single-flight Studio checkpoint. Never starts/resumes a Cloud Control run."""
 import fcntl
 import json
 import os
@@ -71,7 +71,7 @@ def tick(sid):
             run = json.loads(path.read_text())
             if (run.get("notify_session") == sid or run.get("target_path") == str(DEV)) and run.get("status") in ("created", "running"):
                 return "supervisor_owns_work"
-        cap = read(HOME / ".local/bin/local-admit-client", "capacity")
+        cap = read(HOME / ".local/bin/gatekeeper-client", "capacity")
         gate = cap["admission"]
         if gate["gate"] != "running" or gate["active_slots"] or gate["queued"] or cap.get("stale"):
             return "admission_busy"

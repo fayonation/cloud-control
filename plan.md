@@ -1,4 +1,4 @@
-# Hybrid Agent Lab
+# Cloud Control
 
 Design and architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
